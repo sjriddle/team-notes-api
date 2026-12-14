@@ -1,0 +1,274 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  and,
+  arrayContains,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  or,
+  sql,
+} from 'drizzle-orm';
+import { DB, type Db } from '../db/db.module.js';
+import {
+  memberships,
+  noteSearchVector,
+  noteShares,
+  notes,
+  teams,
+} from '../db/schema.js';
+import { TeamsService } from '../teams/teams.service.js';
+import type {
+  CreateNoteDto,
+  ListNotesQueryDto,
+  UpdateNoteDto,
+} from './notes.dto.js';
+
+const noteColumns = {
+  id: notes.id,
+  teamId: notes.teamId,
+  authorId: notes.authorId,
+  title: notes.title,
+  body: notes.body,
+  tags: notes.tags,
+  version: notes.version,
+  createdAt: notes.createdAt,
+  updatedAt: notes.updatedAt,
+};
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function encodeCursor(row: { createdAt: Date; id: string }): string {
+  return Buffer.from(`${row.createdAt.toISOString()}|${row.id}`).toString(
+    'base64url',
+  );
+}
+
+function decodeCursor(cursor: string): { createdAt: string; id: string } {
+  const [createdAt, id] = Buffer.from(cursor, 'base64url')
+    .toString('utf8')
+    .split('|');
+  if (!createdAt || !id || Number.isNaN(Date.parse(createdAt)) || !UUID_RE.test(id)) {
+    throw new BadRequestException('Invalid cursor');
+  }
+  return { createdAt, id };
+}
+
+@Injectable()
+export class NotesService {
+  constructor(
+    @Inject(DB) private readonly db: Db,
+    private readonly teams: TeamsService,
+  ) {}
+
+  async create(userId: string, teamId: string, dto: CreateNoteDto) {
+    await this.teams.requireMember(userId, teamId);
+    const [note] = await this.db
+      .insert(notes)
+      .values({
+        teamId,
+        authorId: userId,
+        title: dto.title,
+        body: dto.body ?? '',
+        tags: dto.tags ?? [],
+      })
+      .returning(noteColumns);
+    return note;
+  }
+
+  /**
+   * Notes owned by the team plus notes other teams have shared with it,
+   * newest first, keyset-paginated on (created_at, id).
+   */
+  async list(userId: string, teamId: string, query: ListNotesQueryDto) {
+    await this.teams.requireMember(userId, teamId);
+    const limit = query.limit ?? 20;
+
+    const sharedWithTeam = this.db
+      .select({ id: noteShares.noteId })
+      .from(noteShares)
+      .where(eq(noteShares.teamId, teamId));
+
+    const conditions = [
+      isNull(notes.deletedAt),
+      or(eq(notes.teamId, teamId), inArray(notes.id, sharedWithTeam)),
+    ];
+    if (query.q) {
+      conditions.push(
+        sql`${noteSearchVector} @@ websearch_to_tsquery('english', ${query.q})`,
+      );
+    }
+    if (query.tag) conditions.push(arrayContains(notes.tags, [query.tag]));
+    if (query.cursor) {
+      const c = decodeCursor(query.cursor);
+      conditions.push(
+        sql`(${notes.createdAt}, ${notes.id}) < (${c.createdAt}::timestamptz, ${c.id}::uuid)`,
+      );
+    }
+
+    const rows = await this.db
+      .select(noteColumns)
+      .from(notes)
+      .where(and(...conditions))
+      .orderBy(desc(notes.createdAt), desc(notes.id))
+      .limit(limit + 1);
+
+    const items = rows.slice(0, limit);
+    return {
+      items,
+      nextCursor: rows.length > limit ? encodeCursor(items[items.length - 1]) : null,
+    };
+  }
+
+  async get(userId: string, noteId: string) {
+    const { note, access } = await this.loadWithAccess(userId, noteId);
+    return { ...note, access };
+  }
+
+  /**
+   * Any member of the owning team may edit. The write only lands if the
+   * client's version is still current; otherwise 409, so concurrent edits
+   * are never silently overwritten.
+   */
+  async update(userId: string, noteId: string, dto: UpdateNoteDto) {
+    await this.requireOwningTeamRole(userId, noteId);
+    const [updated] = await this.db
+      .update(notes)
+      .set({
+        ...(dto.title !== undefined && { title: dto.title }),
+        ...(dto.body !== undefined && { body: dto.body }),
+        ...(dto.tags !== undefined && { tags: dto.tags }),
+        version: sql`${notes.version} + 1`,
+        updatedAt: sql`now()`,
+      })
+      .where(
+        and(
+          eq(notes.id, noteId),
+          eq(notes.version, dto.version),
+          isNull(notes.deletedAt),
+        ),
+      )
+      .returning(noteColumns);
+    if (!updated) {
+      throw new ConflictException(
+        'Note was modified by someone else; re-fetch it and retry with the current version',
+      );
+    }
+    return updated;
+  }
+
+  /** Soft delete. Only the author or an admin of the owning team. */
+  async remove(userId: string, noteId: string) {
+    const { note, role } = await this.requireOwningTeamRole(userId, noteId);
+    if (note.authorId !== userId && role !== 'admin') {
+      throw new ForbiddenException(
+        'Only the author or a team admin can delete a note',
+      );
+    }
+    await this.db
+      .update(notes)
+      .set({ deletedAt: sql`now()` })
+      .where(eq(notes.id, noteId));
+  }
+
+  async listShares(userId: string, noteId: string) {
+    await this.requireOwningTeamRole(userId, noteId);
+    return this.db
+      .select({
+        teamId: noteShares.teamId,
+        teamName: teams.name,
+        sharedBy: noteShares.sharedBy,
+        sharedAt: noteShares.createdAt,
+      })
+      .from(noteShares)
+      .innerJoin(teams, eq(teams.id, noteShares.teamId))
+      .where(eq(noteShares.noteId, noteId));
+  }
+
+  /**
+   * Share read-only with another team. The caller must belong to both the
+   * owning team and the target team, so notes cannot be pushed at arbitrary
+   * teams and team ids cannot be probed.
+   */
+  async share(userId: string, noteId: string, targetTeamId: string) {
+    const { note } = await this.requireOwningTeamRole(userId, noteId);
+    if (targetTeamId === note.teamId) {
+      throw new BadRequestException('Note already belongs to that team');
+    }
+    await this.teams.requireMember(userId, targetTeamId);
+    await this.db
+      .insert(noteShares)
+      .values({ noteId, teamId: targetTeamId, sharedBy: userId })
+      .onConflictDoNothing();
+    return this.listShares(userId, noteId);
+  }
+
+  /**
+   * A member of the owning team can revoke a share; an admin of the
+   * receiving team can decline it.
+   */
+  async unshare(userId: string, noteId: string, targetTeamId: string) {
+    const { note, access } = await this.loadWithAccess(userId, noteId);
+    if (access !== 'write') {
+      const targetRole = await this.teams.getRole(userId, targetTeamId);
+      if (targetRole !== 'admin') {
+        throw new ForbiddenException('Not allowed to remove this share');
+      }
+    }
+    await this.db
+      .delete(noteShares)
+      .where(
+        and(eq(noteShares.noteId, note.id), eq(noteShares.teamId, targetTeamId)),
+      );
+  }
+
+  /**
+   * The single place note visibility is decided:
+   *  - member of the owning team      -> 'write'
+   *  - member of a team it's shared to -> 'read'
+   *  - anyone else                     -> 404 (existence is not revealed)
+   */
+  private async loadWithAccess(userId: string, noteId: string) {
+    const [note] = await this.db
+      .select(noteColumns)
+      .from(notes)
+      .where(and(eq(notes.id, noteId), isNull(notes.deletedAt)));
+    if (!note) throw new NotFoundException('Note not found');
+
+    const role = await this.teams.getRole(userId, note.teamId);
+    if (role) return { note, access: 'write' as const, role };
+
+    const [shared] = await this.db
+      .select({ teamId: noteShares.teamId })
+      .from(noteShares)
+      .innerJoin(
+        memberships,
+        and(
+          eq(memberships.teamId, noteShares.teamId),
+          eq(memberships.userId, userId),
+        ),
+      )
+      .where(eq(noteShares.noteId, noteId))
+      .limit(1);
+    if (!shared) throw new NotFoundException('Note not found');
+    return { note, access: 'read' as const, role: null };
+  }
+
+  private async requireOwningTeamRole(userId: string, noteId: string) {
+    const { note, role } = await this.loadWithAccess(userId, noteId);
+    if (!role) {
+      throw new ForbiddenException(
+        'This note is shared with your team read-only',
+      );
+    }
+    return { note, role };
+  }
+}

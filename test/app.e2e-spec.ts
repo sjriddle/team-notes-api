@@ -1,0 +1,340 @@
+import 'reflect-metadata';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { Test } from '@nestjs/testing';
+import { sql } from 'drizzle-orm';
+import request from 'supertest';
+import { AppModule } from '../src/app.module.js';
+import { configureApp } from '../src/app.setup.js';
+import { DB, type Db } from '../src/db/db.module.js';
+
+let app: NestExpressApplication;
+const http = () => request(app.getHttpServer());
+
+interface Session {
+  id: string;
+  email: string;
+  auth: { Authorization: string };
+}
+
+let counter = 0;
+async function signUp(name: string): Promise<Session> {
+  const email = `${name}-${++counter}@example.com`;
+  const res = await http()
+    .post('/auth/register')
+    .send({ email, name, password: 'correct-horse' })
+    .expect(201);
+  return {
+    id: res.body.user.id,
+    email,
+    auth: { Authorization: `Bearer ${res.body.accessToken}` },
+  };
+}
+
+async function createTeam(owner: Session, name: string): Promise<string> {
+  const res = await http().post('/teams').set(owner.auth).send({ name }).expect(201);
+  return res.body.id;
+}
+
+async function createNote(
+  user: Session,
+  teamId: string,
+  body: Record<string, unknown>,
+) {
+  const res = await http()
+    .post(`/teams/${teamId}/notes`)
+    .set(user.auth)
+    .send(body)
+    .expect(201);
+  return res.body;
+}
+
+beforeAll(async () => {
+  const moduleRef = await Test.createTestingModule({
+    imports: [AppModule],
+  }).compile();
+  app = moduleRef.createNestApplication<NestExpressApplication>();
+  configureApp(app);
+  await app.init();
+  await app
+    .get<Db>(DB)
+    .execute(sql`truncate users, teams, memberships, notes, note_shares cascade`);
+});
+
+afterAll(async () => {
+  await app.close();
+});
+
+describe('auth', () => {
+  it('rejects unauthenticated requests', async () => {
+    await http().get('/teams').expect(401);
+    await http().get('/teams').set('Authorization', 'Bearer nope').expect(401);
+  });
+
+  it('registers, logs in and never returns the password hash', async () => {
+    const alice = await signUp('alice');
+    const login = await http()
+      .post('/auth/login')
+      .send({ email: alice.email.toUpperCase(), password: 'correct-horse' })
+      .expect(200);
+    expect(login.body.user).not.toHaveProperty('passwordHash');
+    const me = await http()
+      .get('/me')
+      .set('Authorization', `Bearer ${login.body.accessToken}`)
+      .expect(200);
+    expect(me.body.email).toBe(alice.email);
+
+    await http()
+      .post('/auth/login')
+      .send({ email: alice.email, password: 'wrong-password' })
+      .expect(401);
+    await http()
+      .post('/auth/register')
+      .send({ email: alice.email, name: 'dup', password: 'correct-horse' })
+      .expect(409);
+  });
+
+  it('validates input', async () => {
+    await http()
+      .post('/auth/register')
+      .send({ email: 'not-an-email', name: 'x', password: 'short' })
+      .expect(400);
+  });
+});
+
+describe('team isolation', () => {
+  it('hides a team and its notes from non-members', async () => {
+    const alice = await signUp('alice');
+    const mallory = await signUp('mallory');
+    const teamId = await createTeam(alice, 'Alpha');
+    const note = await createNote(alice, teamId, { title: 'Secret plan' });
+
+    await http().get(`/teams/${teamId}/notes`).set(mallory.auth).expect(404);
+    await http().get(`/teams/${teamId}/members`).set(mallory.auth).expect(404);
+    await http()
+      .post(`/teams/${teamId}/notes`)
+      .set(mallory.auth)
+      .send({ title: 'intrusion' })
+      .expect(404);
+    await http().get(`/notes/${note.id}`).set(mallory.auth).expect(404);
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(mallory.auth)
+      .send({ title: 'defaced', version: 1 })
+      .expect(404);
+    await http().delete(`/notes/${note.id}`).set(mallory.auth).expect(404);
+
+    const teams = await http().get('/teams').set(mallory.auth).expect(200);
+    expect(teams.body).toEqual([]);
+  });
+
+  it('lets only admins manage members and keeps one admin', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    const carol = await signUp('carol');
+    const teamId = await createTeam(alice, 'Alpha');
+
+    await http()
+      .post(`/teams/${teamId}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(201);
+    await http()
+      .post(`/teams/${teamId}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(409);
+    await http()
+      .post(`/teams/${teamId}/members`)
+      .set(bob.auth)
+      .send({ email: carol.email })
+      .expect(403);
+
+    // The sole admin cannot leave; a member can.
+    await http()
+      .delete(`/teams/${teamId}/members/${alice.id}`)
+      .set(alice.auth)
+      .expect(409);
+    await http()
+      .delete(`/teams/${teamId}/members/${bob.id}`)
+      .set(bob.auth)
+      .expect(204);
+    await http().get(`/teams/${teamId}/notes`).set(bob.auth).expect(404);
+  });
+});
+
+describe('working with notes', () => {
+  it('lets team-mates edit, with stale writes rejected', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    const teamId = await createTeam(alice, 'Alpha');
+    await http()
+      .post(`/teams/${teamId}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(201);
+    const note = await createNote(alice, teamId, { title: 'Draft', body: 'v1' });
+    expect(note.version).toBe(1);
+
+    const bobEdit = await http()
+      .patch(`/notes/${note.id}`)
+      .set(bob.auth)
+      .send({ body: 'bob was here', version: 1 })
+      .expect(200);
+    expect(bobEdit.body.version).toBe(2);
+    expect(bobEdit.body.title).toBe('Draft');
+
+    // Alice still holds version 1: her write must not clobber Bob's.
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(alice.auth)
+      .send({ body: 'alice overwrites', version: 1 })
+      .expect(409);
+    const current = await http().get(`/notes/${note.id}`).set(alice.auth).expect(200);
+    expect(current.body.body).toBe('bob was here');
+
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(alice.auth)
+      .send({ body: 'no version' })
+      .expect(400);
+  });
+
+  it('restricts delete to the author or a team admin', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    const teamId = await createTeam(alice, 'Alpha');
+    await http()
+      .post(`/teams/${teamId}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(201);
+    const alices = await createNote(alice, teamId, { title: "Alice's" });
+    const bobs = await createNote(bob, teamId, { title: "Bob's" });
+
+    await http().delete(`/notes/${alices.id}`).set(bob.auth).expect(403);
+    await http().delete(`/notes/${bobs.id}`).set(alice.auth).expect(204); // admin
+    await http().get(`/notes/${bobs.id}`).set(bob.auth).expect(404);
+
+    const list = await http().get(`/teams/${teamId}/notes`).set(bob.auth).expect(200);
+    expect(list.body.items.map((n: any) => n.id)).toEqual([alices.id]);
+  });
+
+  it('searches, filters by tag and paginates', async () => {
+    const alice = await signUp('alice');
+    const teamId = await createTeam(alice, 'Alpha');
+    for (let i = 1; i <= 5; i++) {
+      await createNote(alice, teamId, {
+        title: `Standup ${i}`,
+        body: i === 3 ? 'Discussed the database migration' : 'Nothing notable',
+        tags: i % 2 ? ['Odd', ' odd ', 'meeting'] : ['even'],
+      });
+    }
+
+    const search = await http()
+      .get(`/teams/${teamId}/notes`)
+      .query({ q: 'migrations' }) // stemmed match
+      .set(alice.auth)
+      .expect(200);
+    expect(search.body.items.map((n: any) => n.title)).toEqual(['Standup 3']);
+
+    const tagged = await http()
+      .get(`/teams/${teamId}/notes`)
+      .query({ tag: 'odd' })
+      .set(alice.auth)
+      .expect(200);
+    expect(tagged.body.items).toHaveLength(3);
+    expect(tagged.body.items[0].tags).toEqual(['odd', 'meeting']);
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const page: any = await http()
+        .get(`/teams/${teamId}/notes`)
+        .query({ limit: 2, ...(cursor && { cursor }) })
+        .set(alice.auth)
+        .expect(200);
+      seen.push(...page.body.items.map((n: any) => n.title));
+      cursor = page.body.nextCursor;
+      pages++;
+    } while (cursor);
+    expect(pages).toBe(3);
+    expect(seen).toEqual([5, 4, 3, 2, 1].map((i) => `Standup ${i}`));
+
+    await http()
+      .get(`/teams/${teamId}/notes`)
+      .query({ cursor: 'garbage' })
+      .set(alice.auth)
+      .expect(400);
+    await http()
+      .get(`/teams/${teamId}/notes`)
+      .query({ limit: 1000 })
+      .set(alice.auth)
+      .expect(400);
+  });
+});
+
+describe('sharing across teams', () => {
+  it('gives the receiving team read-only access until revoked', async () => {
+    const alice = await signUp('alice'); // in Alpha and Beta
+    const bob = await signUp('bob'); // Beta only
+    const mallory = await signUp('mallory'); // Gamma only
+    const alpha = await createTeam(alice, 'Alpha');
+    const beta = await createTeam(bob, 'Beta');
+    const gamma = await createTeam(mallory, 'Gamma');
+    await http()
+      .post(`/teams/${beta}/members`)
+      .set(bob.auth)
+      .send({ email: alice.email })
+      .expect(201);
+    const note = await createNote(alice, alpha, { title: 'Roadmap' });
+    const other = await createNote(alice, alpha, { title: 'Alpha only' });
+
+    await http().get(`/notes/${note.id}`).set(bob.auth).expect(404);
+
+    // Alice cannot push the note at a team she is not in.
+    await http()
+      .post(`/notes/${note.id}/shares`)
+      .set(alice.auth)
+      .send({ teamId: gamma })
+      .expect(404);
+    await http()
+      .post(`/notes/${note.id}/shares`)
+      .set(alice.auth)
+      .send({ teamId: alpha })
+      .expect(400);
+
+    const shares = await http()
+      .post(`/notes/${note.id}/shares`)
+      .set(alice.auth)
+      .send({ teamId: beta })
+      .expect(201);
+    expect(shares.body.map((s: any) => s.teamId)).toEqual([beta]);
+
+    const read = await http().get(`/notes/${note.id}`).set(bob.auth).expect(200);
+    expect(read.body.access).toBe('read');
+    const betaList = await http().get(`/teams/${beta}/notes`).set(bob.auth).expect(200);
+    expect(betaList.body.items.map((n: any) => n.id)).toEqual([note.id]);
+
+    // Read-only: no edits, deletes or re-sharing, and nothing else leaks.
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(bob.auth)
+      .send({ title: 'hijacked', version: 1 })
+      .expect(403);
+    await http().delete(`/notes/${note.id}`).set(bob.auth).expect(403);
+    await http()
+      .post(`/notes/${note.id}/shares`)
+      .set(bob.auth)
+      .send({ teamId: beta })
+      .expect(403);
+    await http().get(`/notes/${other.id}`).set(bob.auth).expect(404);
+    await http().get(`/notes/${note.id}`).set(mallory.auth).expect(404);
+
+    await http()
+      .delete(`/notes/${note.id}/shares/${beta}`)
+      .set(alice.auth)
+      .expect(204);
+    await http().get(`/notes/${note.id}`).set(bob.auth).expect(404);
+  });
+});
