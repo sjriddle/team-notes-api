@@ -195,11 +195,17 @@ describe('working with notes', () => {
     expect(bobEdit.body.title).toBe('Draft');
 
     // Alice still holds version 1: her write must not clobber Bob's.
-    await http()
+    const conflict = await http()
       .patch(`/notes/${note.id}`)
       .set(alice.auth)
       .send({ body: 'alice overwrites', version: 1 })
       .expect(409);
+    // The conflict carries the note as it is now, ready to diff and retry.
+    expect(conflict.body.current).toMatchObject({
+      id: note.id,
+      body: 'bob was here',
+      version: 2,
+    });
     const current = await http()
       .get(`/notes/${note.id}`)
       .set(alice.auth)
@@ -612,5 +618,109 @@ describe('personal notes', () => {
       .set(alice.auth)
       .send({ teamId: personal })
       .expect(400);
+  });
+});
+
+describe('trash and team administration', () => {
+  it('lists deleted notes and restores them', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    const vic = await signUp('vic');
+    const alpha = await createTeam(alice, 'Alpha');
+    for (const [who, role] of [
+      [bob, 'member'],
+      [vic, 'viewer'],
+    ] as const) {
+      await http()
+        .post(`/teams/${alpha}/members`)
+        .set(alice.auth)
+        .send({ email: who.email, role })
+        .expect(201);
+    }
+    const note = await createNote(alice, alpha, {
+      title: 'Keep me',
+      tags: ['x'],
+    });
+    await createNote(alice, alpha, { title: 'Still here' });
+
+    // Restoring a live note is a 404: there is nothing to restore.
+    await http().post(`/notes/${note.id}/restore`).set(alice.auth).expect(404);
+    await http().delete(`/notes/${note.id}`).set(alice.auth).expect(204);
+
+    const trash = await http()
+      .get(`/teams/${alpha}/notes`)
+      .query({ deleted: true })
+      .set(bob.auth)
+      .expect(200);
+    expect(trash.body.items.map((n: any) => n.title)).toEqual(['Keep me']);
+    await http()
+      .get(`/teams/${alpha}/notes`)
+      .query({ deleted: true })
+      .set(vic.auth)
+      .expect(403);
+    await http()
+      .get(`/teams/${alpha}/notes`)
+      .query({ deleted: 'maybe' })
+      .set(alice.auth)
+      .expect(400);
+
+    // Same rule as delete: Bob is neither the author nor an admin.
+    await http().post(`/notes/${note.id}/restore`).set(bob.auth).expect(403);
+    const outsider = await signUp('mallory');
+    await http()
+      .post(`/notes/${note.id}/restore`)
+      .set(outsider.auth)
+      .expect(404);
+
+    const restored = await http()
+      .post(`/notes/${note.id}/restore`)
+      .set(alice.auth)
+      .expect(200);
+    expect(restored.body).toMatchObject({
+      id: note.id,
+      title: 'Keep me',
+      tags: ['x'],
+    });
+    await http().get(`/notes/${note.id}`).set(vic.auth).expect(200);
+  });
+
+  it('lets an admin rename and delete a team, but not a personal one', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    const alpha = await createTeam(alice, 'Alpha');
+    await http()
+      .post(`/teams/${alpha}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(201);
+    const note = await createNote(bob, alpha, { title: 'Team note' });
+
+    await http()
+      .patch(`/teams/${alpha}`)
+      .set(bob.auth)
+      .send({ name: 'x' })
+      .expect(403);
+    await http().delete(`/teams/${alpha}`).set(bob.auth).expect(403);
+    const renamed = await http()
+      .patch(`/teams/${alpha}`)
+      .set(alice.auth)
+      .send({ name: 'Platform' })
+      .expect(200);
+    expect(renamed.body.name).toBe('Platform');
+
+    const personal = (await http().get('/teams').set(alice.auth)).body[0].id;
+    await http()
+      .patch(`/teams/${personal}`)
+      .set(alice.auth)
+      .send({ name: 'x' })
+      .expect(400);
+    await http().delete(`/teams/${personal}`).set(alice.auth).expect(400);
+
+    await http().delete(`/teams/${alpha}`).set(alice.auth).expect(204);
+    await http().get(`/teams/${alpha}/notes`).set(alice.auth).expect(404);
+    await http().get(`/notes/${note.id}`).set(bob.auth).expect(404);
+    // Bob's account and personal team are untouched.
+    const bobTeams = await http().get('/teams').set(bob.auth).expect(200);
+    expect(bobTeams.body.map((t: any) => t.isPersonal)).toEqual([true]);
   });
 });

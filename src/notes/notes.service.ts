@@ -12,6 +12,7 @@ import {
   desc,
   eq,
   inArray,
+  isNotNull,
   isNull,
   or,
   sql,
@@ -103,7 +104,10 @@ export class NotesService {
    * newest first, keyset-paginated on (created_at, id).
    */
   async list(userId: string, teamId: string, query: ListNotesQueryDto) {
-    await this.teams.requireMember(userId, teamId);
+    const { role } = await this.teams.requireMember(userId, teamId);
+    if (query.deleted && role === 'viewer') {
+      throw new ForbiddenException('Viewers cannot list deleted notes');
+    }
     const limit = query.limit ?? 20;
 
     const sharedWithTeam = this.db
@@ -111,10 +115,13 @@ export class NotesService {
       .from(noteShares)
       .where(eq(noteShares.teamId, teamId));
 
-    const conditions = [
-      isNull(notes.deletedAt),
-      or(eq(notes.teamId, teamId), inArray(notes.id, sharedWithTeam)),
-    ];
+    // The trash holds only the team's own notes; shared notes belong elsewhere.
+    const conditions = query.deleted
+      ? [isNotNull(notes.deletedAt), eq(notes.teamId, teamId)]
+      : [
+          isNull(notes.deletedAt),
+          or(eq(notes.teamId, teamId), inArray(notes.id, sharedWithTeam)),
+        ];
     if (query.q) {
       conditions.push(
         sql`${noteSearchVector} @@ websearch_to_tsquery('english', ${query.q})`,
@@ -180,9 +187,20 @@ export class NotesService {
       )
       .returning(noteColumns);
     if (!updated) {
-      throw new ConflictException(
-        'Note was modified by someone else; re-fetch it and retry with the current version',
-      );
+      // Send the note as it is now, so the client can show the difference and
+      // retry without a second request.
+      const [current] = await this.db
+        .select(noteColumns)
+        .from(notes)
+        .where(and(eq(notes.id, noteId), isNull(notes.deletedAt)));
+      if (!current) throw new NotFoundException('Note not found');
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'Note was modified by someone else; retry with the current version',
+        current,
+      });
     }
     return updated;
   }
@@ -199,6 +217,32 @@ export class NotesService {
       .update(notes)
       .set({ deletedAt: sql`now()` })
       .where(eq(notes.id, noteId));
+  }
+
+  /** Undo a delete. Same rule as deleting: the author or a team admin. */
+  async restore(userId: string, noteId: string) {
+    const [note] = await this.db
+      .select({ teamId: notes.teamId, authorId: notes.authorId })
+      .from(notes)
+      .where(and(eq(notes.id, noteId), isNotNull(notes.deletedAt)));
+    const membership = note
+      ? await this.teams.getMembership(userId, note.teamId)
+      : null;
+    if (!note || !membership) throw new NotFoundException('Note not found');
+    if (
+      membership.role === 'viewer' ||
+      (note.authorId !== userId && membership.role !== 'admin')
+    ) {
+      throw new ForbiddenException(
+        'Only the author or a team admin can restore a note',
+      );
+    }
+    const [restored] = await this.db
+      .update(notes)
+      .set({ deletedAt: null })
+      .where(eq(notes.id, noteId))
+      .returning(noteColumns);
+    return restored;
   }
 
   async listShares(userId: string, noteId: string) {

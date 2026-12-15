@@ -32,6 +32,26 @@ export class TeamsController {
     return this.teams.listForUser(user.id);
   }
 
+  /** Admin only. */
+  @Patch(':teamId')
+  rename(
+    @CurrentUser() user: AuthUser,
+    @Param('teamId', ParseUUIDPipe) teamId: string,
+    @Body() dto: CreateTeamDto,
+  ) {
+    return this.teams.rename(user.id, teamId, dto.name);
+  }
+
+  /** Admin only. Permanently deletes the team with its notes and shares. */
+  @Delete(':teamId')
+  @HttpCode(204)
+  remove(
+    @CurrentUser() user: AuthUser,
+    @Param('teamId', ParseUUIDPipe) teamId: string,
+  ) {
+    return this.teams.remove(user.id, teamId);
+  }
+
   @Get(':teamId/members')
   members(
     @CurrentUser() user: AuthUser,

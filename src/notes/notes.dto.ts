@@ -2,6 +2,7 @@ import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsInt,
   IsOptional,
   IsString,
@@ -73,6 +74,14 @@ export class UpdateNoteDto {
 }
 
 export class ListNotesQueryDto {
+  /** `true` lists the team's deleted notes instead (admin or member). */
+  @IsOptional()
+  @Transform(({ value }) =>
+    value === 'true' ? true : value === 'false' ? false : value,
+  )
+  @IsBoolean()
+  deleted?: boolean;
+
   /** Full-text search over title and body (web-search syntax). */
   @IsOptional()
   @IsString()

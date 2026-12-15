@@ -80,7 +80,7 @@ export class TeamsService {
   private rejectPersonal(membership: Membership) {
     if (membership.isPersonal) {
       throw new BadRequestException(
-        'A personal team cannot have its members changed',
+        'A personal team cannot be renamed, deleted or have its members changed',
       );
     }
   }
@@ -97,6 +97,26 @@ export class TeamsService {
         .values({ teamId: team.id, userId, role: 'admin' });
       return { ...team, isPersonal: false, role: 'admin' as const };
     });
+  }
+
+  async rename(actorId: string, teamId: string, name: string) {
+    await this.requireAdminOfSharedTeam(actorId, teamId);
+    const [team] = await this.db
+      .update(teams)
+      .set({ name })
+      .where(eq(teams.id, teamId))
+      .returning({
+        id: teams.id,
+        name: teams.name,
+        createdAt: teams.createdAt,
+      });
+    return { ...team, isPersonal: false, role: 'admin' as const };
+  }
+
+  /** Permanent: the team's memberships, notes and shares go with it. */
+  async remove(actorId: string, teamId: string) {
+    await this.requireAdminOfSharedTeam(actorId, teamId);
+    await this.db.delete(teams).where(eq(teams.id, teamId));
   }
 
   /** The caller's teams with their role in each; personal team first. */

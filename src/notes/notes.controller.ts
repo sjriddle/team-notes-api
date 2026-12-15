@@ -71,6 +71,16 @@ export class NotesController {
     return this.notes.remove(user.id, id);
   }
 
+  /** Undo a delete. Find deleted notes with `GET /teams/:teamId/notes?deleted=true`. */
+  @Post('notes/:id/restore')
+  @HttpCode(200)
+  restore(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.notes.restore(user.id, id);
+  }
+
   @Get('notes/:id/shares')
   listShares(
     @CurrentUser() user: AuthUser,

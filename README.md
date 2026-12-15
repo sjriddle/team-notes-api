@@ -14,8 +14,8 @@ Contents: [Run it](#run-it) · [Try it](#try-it) · [API](#api) ·
 
 ## Run it
 
-Requires Docker only; no local Node is needed to run the service. Running the
-[tests](#tests) does need Node 24.2 or later.
+Requires Docker only. There is nothing to install or configure: Compose
+supplies the database, its URL and a development secret.
 
 ```sh
 docker compose up --build
@@ -23,6 +23,17 @@ docker compose up --build
 
 This starts Postgres, applies the migrations in a one-shot job, then starts the
 API.
+
+To verify it works:
+
+1. `curl http://localhost:3000/health` returns `{"status":"ok"}`.
+2. Open http://localhost:3000/docs and try the endpoints, or paste the
+   walkthrough in [Try it](#try-it).
+3. Run the full test suite inside Docker (no local Node needed):
+
+   ```sh
+   docker compose run --rm test
+   ```
 
 - API: http://localhost:3000
 - Interactive docs (Swagger UI): http://localhost:3000/docs
@@ -75,15 +86,18 @@ All routes except register, login and health need `Authorization: Bearer <token>
 | GET | `/me` | Current user | signed in |
 | POST | `/teams` | Create a team | signed in (becomes admin) |
 | GET | `/teams` | My teams, personal team first | signed in |
+| PATCH | `/teams/:teamId` | Rename a team | admin |
+| DELETE | `/teams/:teamId` | Delete a team with its notes and shares, permanently | admin |
 | GET | `/teams/:teamId/members` | List members | any role |
 | POST | `/teams/:teamId/members` | Add a registered user by email, with a role | admin |
 | PATCH | `/teams/:teamId/members/:userId` | Change a member's role | admin |
 | DELETE | `/teams/:teamId/members/:userId` | Remove a member, or leave | admin, or yourself |
 | POST | `/teams/:teamId/notes` | Create a note | admin, member |
-| GET | `/teams/:teamId/notes` | List notes: `q`, `tag`, `limit`, `cursor` | any role |
+| GET | `/teams/:teamId/notes` | List notes: `q`, `tag`, `limit`, `cursor`; `deleted=true` lists the trash (admin, member) | any role |
 | GET | `/notes/:id` | Read a note | owning team, or a team it is shared with |
-| PATCH | `/notes/:id` | Edit; must send the current `version` | admin, member |
+| PATCH | `/notes/:id` | Edit; must send the current `version`. A `409` includes the current note | admin, member |
 | DELETE | `/notes/:id` | Soft delete | admin, or the author if still a member |
+| POST | `/notes/:id/restore` | Undo a delete | admin, or the author if still a member |
 | GET | `/notes/:id/shares` | Teams the note is shared with | admin, member |
 | POST | `/notes/:id/shares` | Share read-only with another team | admin or member of both teams |
 | DELETE | `/notes/:id/shares/:teamId` | Stop sharing | admin, member, or receiving team's admin |
@@ -198,8 +212,8 @@ A global guard requires authentication on every route; routes opt out with
   counting tags is more awkward than with a tags table.
 - **Pagination** is keyset on `(created_at, id)`: stable and fast while notes
   are added, but no "jump to page N".
-- **Deletes are soft** (`deleted_at`), so a mistake in a shared space can be
-  undone by an operator.
+- **Note deletes are soft** (`deleted_at`): the team can list its deleted notes
+  and restore them. Deleting a whole team is permanent.
 - **Auth** is a stateless one-hour JWT (HS256, algorithm pinned), with no
   refresh or revocation: a leaked token is valid until it expires.
 - **Passwords** use scrypt from `node:crypto` at N=2^17, with the cost stored in
@@ -222,8 +236,6 @@ A global guard requires authentication on every route; routes opt out with
   replica enforces its own limit.
 - **Limit login attempts per account**, not only per IP.
 - **Rank search results by relevance** and add highlighting.
-- **Return the current note in the `409` body**, so a client can show a diff
-  without a second request.
 
 ### Add
 
@@ -232,8 +244,9 @@ A global guard requires authentication on every route; routes opt out with
 - **An audit trail** for membership and sharing changes.
 - **Invitations** for people who have not registered. Today a member must
   already have an account, and adding by email reveals whether one exists.
-- **Team rename and delete.**
-- **Restore and purge for deleted notes.** Soft-deleted rows are kept forever.
+- **A purge for deleted notes.** They can be restored, but are otherwise kept
+  forever.
+- **Soft delete for teams.** Deleting a team is permanent today.
 - **Sharing a note with one person**, not only with a whole team.
 - **Request logs with a request id, metrics, and separate liveness and
   readiness probes.**
@@ -251,10 +264,14 @@ A global guard requires authentication on every route; routes opt out with
 
 ## Configuration
 
+Nothing needs setting to run with Docker Compose; it supplies `DATABASE_URL`
+and a development `JWT_SECRET`. These matter only when running the API outside
+Compose.
+
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `DATABASE_URL` | required | `postgres://...` |
-| `JWT_SECRET` | required | At least 32 characters. Compose supplies a development-only default |
+| `DATABASE_URL` | required (set by Compose) | `postgres://...` |
+| `JWT_SECRET` | required (set by Compose) | At least 32 characters. The Compose value is for development only |
 | `JWT_EXPIRES_IN_SECONDS` | `3600` | Access token lifetime |
 | `PORT` | `3000` | |
 | `RATE_LIMIT_PER_MINUTE` | `300` | Per signed-in user |
@@ -281,9 +298,15 @@ file in `drizzle/`.
 
 ### Tests
 
-Requires **Node 24.2 or later** and Docker (for Postgres). Check with `node -v`
-before you start; on an older version `npm install` stops with an
-"Unsupported engine" error.
+The simplest way needs only Docker:
+
+```sh
+docker compose run --rm test
+```
+
+To run them on your machine instead you need **Node 24.2 or later** and Docker
+(for Postgres). Check with `node -v` first; on an older version `npm install`
+stops with an "Unsupported engine" error.
 
 ```sh
 nvm use                    # optional: switches to the version in .nvmrc
@@ -294,8 +317,8 @@ npm test
 
 End-to-end tests run the real application against a real Postgres, in a
 separate `notes_test` database. They cover isolation between teams, read-only
-sharing, the three roles, personal notes, stale-write rejection, hostile input
-and rate limits. CI runs the type check and this suite on every push to `main`
+sharing, the three roles, personal notes, stale-write rejection, restore, team
+deletion, hostile input and rate limits. CI runs the type check and this suite on every push to `main`
 and every pull request.
 
 ## Layout
