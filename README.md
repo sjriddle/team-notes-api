@@ -287,13 +287,17 @@ A global guard requires authentication on every route; routes opt out with
 ### Stop doing
 
 - **Stop owning passwords.** I would delegate identity to an SSO/OIDC provider
-  and delete the register, login and hashing code. Handling the passwords outside of SSO/OIDC usually increases the attack surface and tends to be a liability.
+  and delete the register, login and hashing code. Storing credentials is a
+  liability this service does not need to carry.
 - **Stop shipping a default `JWT_SECRET` in `docker-compose.yml`.** It exists so
-  a reviewer can start the service with one command. This should be updated to a random secret, handled with a secret manager, or injected from the environment in production.
-- **Stop serving Swagger UI from the production API.** Convenient for review;
-  in production I would publish the OpenAPI document separately. Enabling Swagger UI on a public API is a security risk, as it exposes all endpoints and their parameters.
+  a reviewer can start the service with one command. In production the secret
+  would be random, required at start-up and injected from a secret manager.
+- **Stop serving Swagger UI from the production API.** Convenient for review,
+  but it hands anyone a map of every endpoint and parameter. In production I
+  would publish the OpenAPI document separately, behind authentication.
 - **Stop storing note bodies as plain text in one column.** Once notes need
-  formatting or attachments, I would move to a format like Markdown or HTML, and store attachments in a separate table or object storage.
+  formatting I would store Markdown and render it safely on the client, and
+  keep attachments in object storage with only their metadata in Postgres.
 
 ## Configuration
 
