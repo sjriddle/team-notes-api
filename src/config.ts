@@ -51,3 +51,10 @@ export const config = {
     return int('AUTH_RATE_LIMIT_PER_MINUTE', 10, 1);
   },
 };
+
+/** Reads every value once, so a bad setting stops the API at boot. */
+export function assertConfig(): void {
+  for (const key of Object.keys(config) as (keyof typeof config)[]) {
+    void config[key];
+  }
+}

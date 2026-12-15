@@ -77,7 +77,8 @@ curl -s -X PATCH $API/notes/$NOTE -H "authorization: Bearer $ALICE" -H 'content-
 
 ## API
 
-All routes except register, login and health need `Authorization: Bearer <token>`.
+All routes except register, login, health and the docs page need
+`Authorization: Bearer <token>`.
 
 | Method | Path | Purpose | Who |
 | --- | --- | --- | --- |
@@ -107,8 +108,8 @@ owns the note.
 
 | Role | Can |
 | --- | --- |
-| `admin` | Everything a member can, plus manage members and delete any note |
-| `member` | Read, create, edit and share notes; delete notes they wrote |
+| `admin` | Everything a member can, plus manage members, rename or delete the team, and delete or restore any note |
+| `member` | Read, create, edit and share notes; delete or restore notes they wrote |
 | `viewer` | Read only |
 
 **Personal notes.** Every user gets a one-person team called "Personal" at
@@ -118,12 +119,27 @@ read-only with a team they can write in. Its membership is fixed.
 **Responses.** Lists return `{ "items": [...], "nextCursor": "..." | null }`.
 Errors return `{ "statusCode", "message", "error" }` with `400` validation,
 `401` no or bad token, `403` visible but not allowed, `404` not found or not
-visible, `409` duplicate or stale version, `429` rate limited.
+visible, `409` conflict (duplicate, stale version, or removing the last admin), `429`
+rate limited.
 
 ## How I read the brief
 
-> You're building a note-taking service used and shared amongst several small
-> teams. Users need somewhere to capture and work with their notes.
+> You're building a backend for a note taking service used and shared amongst
+> several small teams. Users need somewhere to capture and work with their
+> notes.
+
+The brief leaves language, framework, schema, endpoints, storage and scope to
+me. Where each is defended:
+
+| Choice | Decision | Where |
+| --- | --- | --- |
+| Language | TypeScript | [Other decisions](#other-decisions-briefly) |
+| Framework | NestJS | [Design choice 3](#3-nestjs-over-express) |
+| Storage and schema | PostgreSQL, five tables | [Design choice 1](#1-a-relational-model-with-one-place-that-decides-who-can-see-a-note) |
+| Endpoints | REST, notes addressed by id | [Other decisions](#other-decisions-briefly) |
+| Scope | Below | |
+
+What I took the brief to mean:
 
 - **"Used and shared amongst several small teams"**, both ways: teams are
   isolated from each other, and a note can be shared from one team to another.
@@ -135,8 +151,16 @@ visible, `409` duplicate or stale version, `429` rate limited.
 - **A user can be in several teams**, with a role in each.
 - **"Capture and work with"** means create, edit, tag, search, filter, page
   through and delete. Plain-text bodies; no attachments.
-- **No front-end.** The brief asks for a back-end; Swagger at `/docs` and the
+
+Left out on purpose, so the time went on getting sharing and concurrent edits
+right:
+
+- **A front-end.** The brief asks for a backend; Swagger at `/docs` and the
   curl walkthrough stand in as the client.
+- **Real-time co-editing.** See design choice 2.
+- **Rich text and attachments.**
+- **Account recovery and email** (password reset, verification, invitations).
+- **Note history and an audit trail.**
 
 ## The design choices I spent the most time on
 
@@ -144,7 +168,7 @@ visible, `409` duplicate or stale version, `429` rate limited.
 
 PostgreSQL, with `users`, `teams`, `memberships`, `notes` (each owned by one
 team) and `note_shares`. One function, `NotesService.loadWithAccess`, decides
-access for every note route: admins and members of the owning team get `write`;
+what a caller may do with a note: admins and members of the owning team get `write`;
 its viewers, and members of a team the note is shared with, get `read`;
 everyone else gets `404`.
 
@@ -176,8 +200,9 @@ somebody else saved first and the API answers `409`.
   co-editing (CRDT) is a large, stateful build, out of proportion for small
   teams. The version check is one atomic statement, holds no lock while someone
   types, and keeps the API stateless.
-- **Cost.** Clients must handle the `409` (re-fetch, merge, retry), and the
-  check is per note, so edits to different fields still conflict.
+- **Cost.** Clients must handle the `409` (merge and retry; the response
+  carries the current note), and the check is per note, so edits to different
+  fields still conflict.
 
 ### 3. NestJS over Express
 
@@ -198,9 +223,16 @@ A global guard requires authentication on every route; routes opt out with
 
 ## Other decisions, briefly
 
-- **TypeScript.** Types flow from the Drizzle schema into every query result,
-  so a renamed column is a compile error. Request bodies are still validated at
-  runtime.
+- **TypeScript.** One language for the API, the schema and the tests. Types
+  flow from the Drizzle schema into every query result, so a renamed column is
+  a compile error. The cost is a build step, and types vanish at runtime, so
+  request bodies are still validated.
+- **Endpoints.** A note is created and listed under its team
+  (`/teams/:teamId/notes`) because it always belongs to one, but is read and
+  changed at `/notes/:id` because a reader may reach it through a share without
+  being in that team. Restore is a `POST` action because it is not a field
+  update. The version travels in the request body, not an `If-Match` header, so
+  it is visible in the docs and hard to forget.
 - **Drizzle ORM.** Typed and close to SQL, with raw SQL where needed (search,
   pagination).
 - **Migrations** are committed SQL applied by a one-shot Compose job. The API
@@ -236,6 +268,7 @@ A global guard requires authentication on every route; routes opt out with
   replica enforces its own limit.
 - **Limit login attempts per account**, not only per IP.
 - **Rank search results by relevance** and add highlighting.
+- **Version the API** (`/v1`) before a second client depends on it.
 
 ### Add
 
@@ -318,8 +351,8 @@ npm test
 End-to-end tests run the real application against a real Postgres, in a
 separate `notes_test` database. They cover isolation between teams, read-only
 sharing, the three roles, personal notes, stale-write rejection, restore, team
-deletion, hostile input and rate limits. CI runs the type check and this suite on every push to `main`
-and every pull request.
+deletion, hostile input and rate limits. CI runs the type check and this suite
+on every push to `main` and every pull request.
 
 ## Layout
 

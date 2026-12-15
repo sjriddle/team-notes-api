@@ -396,6 +396,43 @@ describe('hostile input', () => {
       .expect(400);
   });
 
+  it('rejects blank names and treats explicit nulls as not sent', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    await http()
+      .post('/teams')
+      .set(alice.auth)
+      .send({ name: '   ' })
+      .expect(400);
+    const teamId = await createTeam(alice, '  Alpha  ');
+    await http()
+      .post(`/teams/${teamId}/notes`)
+      .set(alice.auth)
+      .send({ title: '   ' })
+      .expect(400);
+    const note = await createNote(alice, teamId, { title: '  Padded  ' });
+    expect(note.title).toBe('Padded');
+
+    // A null field is ignored, never written to a NOT NULL column.
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(alice.auth)
+      .send({ title: null, version: 1 })
+      .expect(400); // nothing left to update
+    const edited = await http()
+      .patch(`/notes/${note.id}`)
+      .set(alice.auth)
+      .send({ title: null, body: 'kept title', version: 1 })
+      .expect(200);
+    expect(edited.body).toMatchObject({ title: 'Padded', body: 'kept title' });
+    const added = await http()
+      .post(`/teams/${teamId}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email, role: null })
+      .expect(201);
+    expect(added.body.role).toBe('member');
+  });
+
   it('rejects forged cursors with 400', async () => {
     const alice = await signUp('alice');
     const teamId = await createTeam(alice, 'Alpha');

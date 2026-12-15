@@ -12,6 +12,7 @@ import {
   Min,
   MinLength,
 } from 'class-validator';
+import { Trim } from '../common/trim.decorator.js';
 
 /** Tags are stored trimmed, lower-cased and de-duplicated. */
 const normaliseTags = ({ value }: { value: unknown }) =>
@@ -26,6 +27,7 @@ const normaliseTags = ({ value }: { value: unknown }) =>
     : value;
 
 export class CreateNoteDto {
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(200)
@@ -48,6 +50,7 @@ export class CreateNoteDto {
 
 export class UpdateNoteDto {
   @IsOptional()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(200)

@@ -7,8 +7,10 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { Trim } from '../common/trim.decorator.js';
 
 export class CreateTeamDto {
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(100)

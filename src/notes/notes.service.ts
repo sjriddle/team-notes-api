@@ -161,20 +161,17 @@ export class NotesService {
    * are never silently overwritten.
    */
   async update(userId: string, noteId: string, dto: UpdateNoteDto) {
-    if (
-      dto.title === undefined &&
-      dto.body === undefined &&
-      dto.tags === undefined
-    ) {
+    // `== null`: a field sent as null is treated as not sent.
+    if (dto.title == null && dto.body == null && dto.tags == null) {
       throw new BadRequestException('Nothing to update');
     }
     await this.requireWrite(userId, noteId);
     const [updated] = await this.db
       .update(notes)
       .set({
-        ...(dto.title !== undefined && { title: dto.title }),
-        ...(dto.body !== undefined && { body: dto.body }),
-        ...(dto.tags !== undefined && { tags: dto.tags }),
+        ...(dto.title != null && { title: dto.title }),
+        ...(dto.body != null && { body: dto.body }),
+        ...(dto.tags != null && { tags: dto.tags }),
         version: sql`${notes.version} + 1`,
         updatedAt: sql`now()`,
       })

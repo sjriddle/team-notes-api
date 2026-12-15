@@ -67,7 +67,12 @@ export class TeamsController {
     @Param('teamId', ParseUUIDPipe) teamId: string,
     @Body() dto: AddMemberDto,
   ) {
-    return this.teams.addMember(user.id, teamId, dto.email, dto.role);
+    return this.teams.addMember(
+      user.id,
+      teamId,
+      dto.email,
+      dto.role ?? 'member',
+    );
   }
 
   /** Admin only. Change a member's role: admin, member or viewer. */

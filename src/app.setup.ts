@@ -2,10 +2,11 @@ import { ValidationPipe } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import { RejectNulPipe } from './common/reject-nul.pipe.js';
-import { config } from './config.js';
+import { assertConfig, config } from './config.js';
 
 /** Shared by main.ts and the e2e tests so both run the same pipeline. */
 export function configureApp(app: NestExpressApplication) {
+  assertConfig();
   // The API serves JSON; the only HTML is Swagger UI, which the default
   // content security policy would break, so that one header is left off.
   app.use(helmet({ contentSecurityPolicy: false }));
