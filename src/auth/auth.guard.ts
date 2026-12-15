@@ -29,9 +29,10 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException('Missing bearer token');
     }
     try {
-      const payload = await this.jwt.verifyAsync<{ sub: string; email: string }>(
-        token,
-      );
+      const payload = await this.jwt.verifyAsync<{
+        sub: string;
+        email: string;
+      }>(token);
       req.user = { id: payload.sub, email: payload.email } satisfies AuthUser;
     } catch {
       throw new UnauthorizedException('Invalid or expired token');

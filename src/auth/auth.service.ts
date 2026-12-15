@@ -20,6 +20,10 @@ const publicUser = {
 
 @Injectable()
 export class AuthService {
+  // Verified against when the email is unknown, so login takes the same time
+  // whether or not the account exists.
+  private readonly dummyHash = hashPassword('not-a-real-password');
+
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly jwt: JwtService,
@@ -46,8 +50,12 @@ export class AuthService {
       .select()
       .from(users)
       .where(eq(users.email, dto.email));
+    const ok = await verifyPassword(
+      dto.password,
+      row?.passwordHash ?? (await this.dummyHash),
+    );
     // Same error for unknown email and wrong password.
-    if (!row || !(await verifyPassword(dto.password, row.passwordHash))) {
+    if (!row || !ok) {
       throw new UnauthorizedException('Invalid email or password');
     }
     const { passwordHash: _omit, ...user } = row;

@@ -5,6 +5,7 @@ import { sql } from 'drizzle-orm';
 import request from 'supertest';
 import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
+import { describeUnknownError } from '../src/common/errors.filter.js';
 import { DB, type Db } from '../src/db/db.module.js';
 
 let app: NestExpressApplication;
@@ -31,7 +32,11 @@ async function signUp(name: string): Promise<Session> {
 }
 
 async function createTeam(owner: Session, name: string): Promise<string> {
-  const res = await http().post('/teams').set(owner.auth).send({ name }).expect(201);
+  const res = await http()
+    .post('/teams')
+    .set(owner.auth)
+    .send({ name })
+    .expect(201);
   return res.body.id;
 }
 
@@ -57,7 +62,9 @@ beforeAll(async () => {
   await app.init();
   await app
     .get<Db>(DB)
-    .execute(sql`truncate users, teams, memberships, notes, note_shares cascade`);
+    .execute(
+      sql`truncate users, teams, memberships, notes, note_shares cascade`,
+    );
 });
 
 afterAll(async () => {
@@ -172,7 +179,10 @@ describe('working with notes', () => {
       .set(alice.auth)
       .send({ email: bob.email })
       .expect(201);
-    const note = await createNote(alice, teamId, { title: 'Draft', body: 'v1' });
+    const note = await createNote(alice, teamId, {
+      title: 'Draft',
+      body: 'v1',
+    });
     expect(note.version).toBe(1);
 
     const bobEdit = await http()
@@ -189,7 +199,10 @@ describe('working with notes', () => {
       .set(alice.auth)
       .send({ body: 'alice overwrites', version: 1 })
       .expect(409);
-    const current = await http().get(`/notes/${note.id}`).set(alice.auth).expect(200);
+    const current = await http()
+      .get(`/notes/${note.id}`)
+      .set(alice.auth)
+      .expect(200);
     expect(current.body.body).toBe('bob was here');
 
     await http()
@@ -215,7 +228,10 @@ describe('working with notes', () => {
     await http().delete(`/notes/${bobs.id}`).set(alice.auth).expect(204); // admin
     await http().get(`/notes/${bobs.id}`).set(bob.auth).expect(404);
 
-    const list = await http().get(`/teams/${teamId}/notes`).set(bob.auth).expect(200);
+    const list = await http()
+      .get(`/teams/${teamId}/notes`)
+      .set(bob.auth)
+      .expect(200);
     expect(list.body.items.map((n: any) => n.id)).toEqual([alices.id]);
   });
 
@@ -311,9 +327,15 @@ describe('sharing across teams', () => {
       .expect(201);
     expect(shares.body.map((s: any) => s.teamId)).toEqual([beta]);
 
-    const read = await http().get(`/notes/${note.id}`).set(bob.auth).expect(200);
+    const read = await http()
+      .get(`/notes/${note.id}`)
+      .set(bob.auth)
+      .expect(200);
     expect(read.body.access).toBe('read');
-    const betaList = await http().get(`/teams/${beta}/notes`).set(bob.auth).expect(200);
+    const betaList = await http()
+      .get(`/teams/${beta}/notes`)
+      .set(bob.auth)
+      .expect(200);
     expect(betaList.body.items.map((n: any) => n.id)).toEqual([note.id]);
 
     // Read-only: no edits, deletes or re-sharing, and nothing else leaks.
@@ -336,5 +358,91 @@ describe('sharing across teams', () => {
       .set(alice.auth)
       .expect(204);
     await http().get(`/notes/${note.id}`).set(bob.auth).expect(404);
+  });
+});
+
+describe('hostile input', () => {
+  it('rejects null characters with 400 wherever text is accepted', async () => {
+    const alice = await signUp('alice');
+    const teamId = await createTeam(alice, 'Alpha');
+    await http()
+      .post(`/teams/${teamId}/notes`)
+      .set(alice.auth)
+      .send({ title: 'bad\u0000title' })
+      .expect(400);
+    await http()
+      .post(`/teams/${teamId}/notes`)
+      .set(alice.auth)
+      .send({ title: 'ok', tags: ['a\u0000b'] })
+      .expect(400);
+    await http()
+      .get(`/teams/${teamId}/notes?q=%00`)
+      .set(alice.auth)
+      .expect(400);
+    await http()
+      .post('/auth/register')
+      .send({
+        email: 'nul@example.com',
+        name: 'a\u0000',
+        password: 'correct-horse',
+      })
+      .expect(400);
+  });
+
+  it('rejects forged cursors with 400', async () => {
+    const alice = await signUp('alice');
+    const teamId = await createTeam(alice, 'Alpha');
+    const forge = (raw: string) => Buffer.from(raw).toString('base64url');
+    const id = '00000000-0000-4000-8000-000000000000';
+    for (const raw of [
+      `2026-13-45T00:00:00.000Z|${id}`, // not a real date
+      `2026|${id}`, // parses in JS, not the issued format
+      `2026-01-01T00:00:00.000Z|not-a-uuid`,
+      `2026-01-01T00:00:00.000Z|${id}|extra`,
+    ]) {
+      await http()
+        .get(`/teams/${teamId}/notes`)
+        .query({ cursor: forge(raw) })
+        .set(alice.auth)
+        .expect(400);
+    }
+  });
+
+  it('answers malformed JSON and empty updates with 400', async () => {
+    const alice = await signUp('alice');
+    const teamId = await createTeam(alice, 'Alpha');
+    const note = await createNote(alice, teamId, { title: 'n' });
+    await http()
+      .post(`/teams/${teamId}/notes`)
+      .set(alice.auth)
+      .set('content-type', 'application/json')
+      .send('{"title":')
+      .expect(400);
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(alice.auth)
+      .send({ version: 1 })
+      .expect(400);
+  });
+
+  it('keeps bound query parameters out of the error log', () => {
+    const err = Object.assign(
+      new Error('Failed query: insert into notes ... params: my secret note'),
+      {
+        query: 'insert into notes (title) values ($1)',
+        params: ['my secret note'],
+        cause: { code: '22021', message: 'invalid byte sequence' },
+      },
+    );
+    const logged = JSON.stringify(describeUnknownError(err));
+    expect(logged).toContain('insert into notes (title) values ($1)');
+    expect(logged).toContain('22021');
+    expect(logged).not.toContain('my secret note');
+  });
+
+  it('sets security headers', async () => {
+    const res = await http().get('/health').expect(200);
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['x-powered-by']).toBeUndefined();
   });
 });

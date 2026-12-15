@@ -33,7 +33,7 @@ services:
     environment:
       DATABASE_URL: postgres://notes:notes@db:5432/notes
       # Development default only. Set a real secret in any shared environment.
-      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-before-sharing}
       PORT: 3000
     ports:
       - '${API_PORT:-3000}:3000'

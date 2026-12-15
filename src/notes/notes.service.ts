@@ -45,6 +45,7 @@ const noteColumns = {
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TIMESTAMP_RE = /^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 function encodeCursor(row: { createdAt: Date; id: string }): string {
   return Buffer.from(`${row.createdAt.toISOString()}|${row.id}`).toString(
@@ -52,13 +53,23 @@ function encodeCursor(row: { createdAt: Date; id: string }): string {
   );
 }
 
+/**
+ * Accepts only what encodeCursor produces; anything looser would reach
+ * Postgres and fail there as a cast error (a 500, not a 400).
+ */
 function decodeCursor(cursor: string): { createdAt: string; id: string } {
-  const [createdAt, id] = Buffer.from(cursor, 'base64url')
+  const [createdAt, id, ...rest] = Buffer.from(cursor, 'base64url')
     .toString('utf8')
     .split('|');
-  if (!createdAt || !id || Number.isNaN(Date.parse(createdAt)) || !UUID_RE.test(id)) {
-    throw new BadRequestException('Invalid cursor');
-  }
+  const valid =
+    rest.length === 0 &&
+    createdAt !== undefined &&
+    id !== undefined &&
+    ISO_TIMESTAMP_RE.test(createdAt) &&
+    !Number.isNaN(Date.parse(createdAt)) &&
+    new Date(createdAt).toISOString() === createdAt &&
+    UUID_RE.test(id);
+  if (!valid) throw new BadRequestException('Invalid cursor');
   return { createdAt, id };
 }
 
@@ -124,7 +135,8 @@ export class NotesService {
     const items = rows.slice(0, limit);
     return {
       items,
-      nextCursor: rows.length > limit ? encodeCursor(items[items.length - 1]) : null,
+      nextCursor:
+        rows.length > limit ? encodeCursor(items[items.length - 1]) : null,
     };
   }
 
@@ -139,6 +151,13 @@ export class NotesService {
    * are never silently overwritten.
    */
   async update(userId: string, noteId: string, dto: UpdateNoteDto) {
+    if (
+      dto.title === undefined &&
+      dto.body === undefined &&
+      dto.tags === undefined
+    ) {
+      throw new BadRequestException('Nothing to update');
+    }
     await this.requireOwningTeamRole(userId, noteId);
     const [updated] = await this.db
       .update(notes)
@@ -226,7 +245,10 @@ export class NotesService {
     await this.db
       .delete(noteShares)
       .where(
-        and(eq(noteShares.noteId, note.id), eq(noteShares.teamId, targetTeamId)),
+        and(
+          eq(noteShares.noteId, note.id),
+          eq(noteShares.teamId, targetTeamId),
+        ),
       );
   }
 

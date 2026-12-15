@@ -19,7 +19,9 @@ export class TeamsService {
     const [row] = await this.db
       .select({ role: memberships.role })
       .from(memberships)
-      .where(and(eq(memberships.teamId, teamId), eq(memberships.userId, userId)));
+      .where(
+        and(eq(memberships.teamId, teamId), eq(memberships.userId, userId)),
+      );
     return row?.role ?? null;
   }
 
@@ -90,7 +92,8 @@ export class TeamsService {
       .select({ id: users.id, email: users.email, name: users.name })
       .from(users)
       .where(eq(users.email, email));
-    if (!user) throw new NotFoundException('No registered user with that email');
+    if (!user)
+      throw new NotFoundException('No registered user with that email');
     try {
       await this.db
         .insert(memberships)

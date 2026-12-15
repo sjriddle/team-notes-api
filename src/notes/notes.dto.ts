@@ -17,7 +17,9 @@ const normaliseTags = ({ value }: { value: unknown }) =>
   Array.isArray(value)
     ? [
         ...new Set(
-          value.map((t) => (typeof t === 'string' ? t.trim().toLowerCase() : t)),
+          value.map((t) =>
+            typeof t === 'string' ? t.trim().toLowerCase() : t,
+          ),
         ),
       ]
     : value;

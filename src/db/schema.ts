@@ -72,7 +72,11 @@ export const notes = pgTable(
     deletedAt: ts('deleted_at'),
   },
   (t) => [
-    index('notes_team_created_idx').on(t.teamId, t.createdAt.desc(), t.id.desc()),
+    index('notes_team_created_idx').on(
+      t.teamId,
+      t.createdAt.desc(),
+      t.id.desc(),
+    ),
     index('notes_tags_idx').using('gin', t.tags),
     index('notes_search_idx').using(
       'gin',

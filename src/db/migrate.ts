@@ -17,7 +17,8 @@ export async function runMigrations(databaseUrl: string) {
 
 if (import.meta.main) {
   const url = process.env.DATABASE_URL;
-  if (!url) throw new Error('Missing required environment variable DATABASE_URL');
+  if (!url)
+    throw new Error('Missing required environment variable DATABASE_URL');
   await runMigrations(url);
   console.log('Migrations applied');
 }

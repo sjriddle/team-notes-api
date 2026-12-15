@@ -6,6 +6,11 @@ notes.
 
 Stack: TypeScript, NestJS 12, PostgreSQL 17, Drizzle ORM, Docker Compose.
 
+Contents: [Run it](#run-it) · [Try it](#try-it) · [API](#api) ·
+[How I read the brief](#how-i-read-the-brief) ·
+[The design choices I spent the most time on](#the-design-choices-i-spent-the-most-time-on) ·
+[If I had more time](#if-i-had-more-time) · [Tests](#tests)
+
 ## Run it
 
 Requires Docker only.
@@ -83,9 +88,15 @@ All routes except register, login and health need `Authorization: Bearer <token>
 | DELETE | `/notes/:id/shares/:teamId` | Stop sharing | owning team member, or receiving team admin |
 
 Errors use one shape: `{ "statusCode": 409, "message": "...", "error": "Conflict" }`.
+Status codes: `400` validation, `401` no or bad token, `403` visible but not
+allowed, `404` not found or not visible, `409` duplicate or stale version,
+`429` rate limited.
 List responses are `{ "items": [...], "nextCursor": "..." | null }`.
 
-## Assumptions
+## How I read the brief
+
+> You're building a note-taking service used and shared amongst several small
+> teams. Users need somewhere to capture and work with their notes.
 
 The brief is short, so these are the readings I built to:
 
@@ -103,81 +114,175 @@ The brief is short, so these are the readings I built to:
 - Teams are small, so team administration is minimal: add by email, remove,
   leave.
 
-## Design and trade-offs
+## The design choices I spent the most time on
 
-**NestJS over Express.** The hard part of this service is authorisation: who can
-see and change which note. Nest gives that a declared structure (a global auth
-guard, `@Public()` opt-outs, validated DTOs, generated OpenAPI) that the next
-engineer will recognise. The cost is a heavier dependency tree and more
-ceremony than a few Express handlers. For a service that several teams depend
-on, I judged the structure worth it; for a one-file prototype I would not.
+### 1. A relational model, with one place that decides who can see a note
 
-**Secure by default.** The auth guard is global, so a new route is protected
-unless someone explicitly marks it public. Forgetting a decorator fails closed.
+PostgreSQL, with `users`, `teams`, `memberships`, `notes` (each owned by one
+team) and `note_shares`. One function, `NotesService.loadWithAccess`, decides
+access for every note route: members of the owning team get `write`, members
+of a team the note is shared with get `read`, and everyone else gets `404`.
 
-**One place decides note visibility.** `NotesService.loadWithAccess` returns
-`write` (owning team), `read` (shared-with team) or 404. Every note route goes
-through it. Callers with no access get 404, not 403, so ids cannot be probed
-to learn what exists; 403 is used only when the caller can already see the
-resource but may not perform the action.
+- **Why relational.** The hard part is not storing notes but deciding who can
+  see them, and that is a question about relationships. In Postgres it is a
+  join that is correct at the moment of the request, so removing a member or
+  revoking a share takes effect on the next call. A document store would have
+  me copy membership into each note and keep the copies in step.
+- **Why 404 and not 403.** Ids cannot be probed to learn what exists. `403` is
+  used only when the caller can see the thing but may not do that action.
+- **Why sharing is read-only.** The owning team stays the one place a note is
+  edited, deleted and shared from. The sharer must belong to both teams, so
+  notes cannot be pushed at unrelated teams.
+- **Cost.** Schema changes need migrations, every request reads membership
+  from the database, and the list query's "owned OR shared" filter cannot be
+  fully served by one index.
 
-**Optimistic concurrency over last-write-wins.** Shared notes mean two people
-will edit at once. Each note has a `version`; an update must send the version
-it read and is applied with `WHERE version = ?`. A stale write gets 409 and
-nothing is lost. The cost is that clients must handle the 409 (re-fetch,
-merge, retry). Real-time co-editing (CRDT/OT) would remove that burden but is
-far beyond what small teams taking notes need.
+### 2. Concurrent edits: a version check, not last-write-wins
 
-**Postgres does the searching.** Full-text search is a GIN index over
-`to_tsvector(title || body)`, queried with `websearch_to_tsquery`; tags are a
-`text[]` with a GIN index. There is no second system to run or keep in sync.
-The trade-off is basic relevance: results are ordered newest-first, not ranked,
-and stemming is English-only.
+Every note has a `version`. An update must send the version the client last
+read and is applied with `WHERE id = $1 AND version = $2`; if no row matches,
+somebody else saved first and the API answers `409`.
 
-**Tags as an array, not a table.** Simple to read and write, and indexed. It
-makes renaming a tag across a team or listing tag counts more awkward; a
-`tags` table would be the move if tag management became a feature.
+- **Why.** Shared notes mean two people will edit the same note.
+  Last-write-wins silently erases the first save. Locking a note leaves
+  stranded locks to clean up. Real-time co-editing (CRDT) is a large, stateful
+  build that is out of proportion for small teams. The version check is one
+  atomic statement, holds no lock while someone types, and keeps the API
+  stateless.
+- **Cost.** Clients must handle the `409` (re-fetch, merge, retry), and the
+  check is per note, so edits to different fields of one note still conflict.
 
-**Keyset pagination.** Cursors encode `(created_at, id)`, so pages stay stable
-and fast while notes are being added, unlike OFFSET. The trade-off is no
-"jump to page N". Timestamps are stored at millisecond precision so they
-survive the round-trip through JavaScript dates exactly.
+### 3. NestJS over Express
 
-**Soft delete.** Deleting sets `deleted_at`, so a mistaken delete in a shared
-space is recoverable by an operator. There is no restore endpoint or purge job
-yet, so rows are kept indefinitely.
+Authentication is switched on for every route by a global guard, and routes
+opt out with `@Public()`. Only register, login, health and the docs page are
+public.
 
-**Stateless JWT, built-in password hashing.** Tokens are HS256, one hour, with
-no refresh or revocation: simple and horizontally scalable, but a leaked token
-is valid until it expires. Passwords use scrypt from `node:crypto`, which
-avoids a native dependency. A production deployment for real teams would more
-likely delegate identity to an SSO/OIDC provider.
+- **Why.** In Express, protecting a route is something you remember to do;
+  here a new route is protected even if its author forgets. Nest also gives a
+  structure other engineers know, dependency injection that lets the tests
+  boot the real application, and an OpenAPI page generated from the same DTOs
+  that validate requests.
+- **What it does not do.** Nest does not supply the auth itself: the JWT guard
+  is about 40 lines I wrote, and the access rule lives in a service because it
+  depends on data only known after a query.
+- **Cost.** A heavier dependency tree, decorators that rely on a legacy
+  TypeScript feature, and more ceremony per endpoint. For a one-file prototype
+  I would use Express.
 
-**Migrations are committed SQL run by an init job.** `drizzle-kit generate`
-writes reviewable SQL into `drizzle/`; the `migrate` Compose service applies it
-and the API waits on `service_completed_successfully`. The API never migrates
-on boot, so several API replicas cannot race each other. The same image is used
-for both, so the migrations that ship are the ones the code was built against.
+## Other decisions, briefly
 
-**Drizzle.** Close to SQL, fully typed, and it gets out of the way for the two
-queries that need raw SQL (search and the keyset comparison). It has no
-official Nest integration; `DbModule` is the ~20 lines that provide it.
+- **TypeScript.** Types flow from the Drizzle schema into every query result,
+  so a renamed column is a compile error and not a runtime surprise. Types
+  vanish at runtime, which is why request bodies are still validated.
+- **Drizzle ORM.** Close to SQL and fully typed, and it gets out of the way for
+  the two queries that need raw SQL (search and the pagination comparison). It
+  has no official Nest integration; `DbModule` is the small provider that
+  supplies it.
+- **Migrations are committed SQL, applied by an init job.** `drizzle-kit
+  generate` writes reviewable SQL into `drizzle/`. The `migrate` Compose service
+  applies it and the API waits on `service_completed_successfully`. The API
+  never migrates on boot, so several replicas cannot race each other.
+- **Postgres does the searching.** Full-text search is a GIN index over
+  `to_tsvector(title || body)`, queried with `websearch_to_tsquery`. No second
+  system to run or keep in sync. Results are newest-first, not ranked by
+  relevance, and stemming is English-only.
+- **Tags are a `text[]` column** with a GIN index: simple to read, write and
+  filter. Renaming a tag across a team or counting tags is more awkward than
+  with a tags table.
+- **Keyset pagination.** Cursors encode `(created_at, id)`, so pages stay
+  stable and fast while notes are being added, unlike `OFFSET`. There is no
+  "jump to page N". Timestamps are stored at millisecond precision so they
+  survive the round-trip through JavaScript dates exactly.
+- **Soft delete.** Deleting sets `deleted_at`, so a mistaken delete in a shared
+  space can be undone by an operator. Only the author or a team admin can
+  delete.
+- **Stateless JWT.** HS256 with the algorithm pinned on verification, one hour,
+  no refresh or revocation. Simple and horizontally scalable; a leaked token is
+  valid until it expires.
+- **Passwords** use scrypt from `node:crypto` at N=2^17 (about 128 MB and 200 ms
+  per hash), which avoids a native dependency. The cost parameters are stored
+  with each hash so they can be raised later. Login takes the same time whether
+  or not the email exists.
+- **Rate limiting per user.** Register and login allow 10 attempts a minute per
+  IP; everything else allows 300 a minute per signed-in user. Authentication
+  runs first so the limit can be keyed by user: a small team often sits behind
+  one office IP and should not share one allowance. `X-Forwarded-For` is
+  believed only for `TRUST_PROXY` hops.
+- **Failing fast and logging safely.** Database connections and statements have
+  timeouts, so a slow query or an exhausted pool returns an error and does not
+  hang requests. Unexpected errors return a plain 500 and are logged with the
+  SQL text only, never the bound values (note text, password hashes). Null
+  characters and forged pagination cursors are rejected with `400` before they
+  reach Postgres.
 
-## Known limits and what I would do next
+## If I had more time
 
-- The list query combines "owned by team" and "shared with team" with an `OR`,
-  which is fine at small-team scale but would be split into a `UNION` if note
-  counts grew large.
-- No rate limiting or account lockout on the auth routes.
-- No refresh tokens, password reset or email verification; members can only be
-  added if they have already registered (no invitations).
-- No audit trail or note history. With versions already in place, keeping prior
-  revisions would be a natural next step.
-- No restore endpoint for soft-deleted notes, and no personal/private notes.
-- No structured request logging, metrics or tracing.
-- Search ranking, highlighting and non-English text.
+### Change
+
+- **Split the list query.** "Owned by my team OR shared with my team" would
+  become a `UNION` of two indexed queries. Fine at small-team scale today, the
+  first thing to slow down as notes grow.
+- **Move rate-limit counters out of process.** They are in memory, so each API
+  replica enforces its own limit. A shared store (Redis) or limits at the edge
+  fixes that.
+- **Limit login attempts per account as well as per IP**, so one account cannot
+  be attacked from many addresses.
+- **Rank search results by relevance**, and add highlighting. Results are
+  currently newest-first.
+- **Make conflicts easier for clients.** Return the current note in the `409`
+  body so a client can show a diff without a second request, and accept the
+  version as an `If-Match` header.
+
+### Add
+
+- **Note history.** Versions are already counted; keeping the prior revisions
+  would give undo and "who changed what".
+- **An audit trail** for membership and sharing changes.
+- **Invitations** for people who have not registered yet. Today a member can
+  only be added by the email of an existing account, which also reveals whether
+  that email has an account.
+- **Role changes and team rename/delete endpoints.** Today a role is set when a
+  member is added.
+- **Restore and purge for deleted notes.** Soft-deleted rows are currently kept
+  forever and can only be restored in the database.
+- **Personal (private) notes** that belong to one user and no team.
+- **Operational basics:** structured request logs with a request id, metrics,
+  and separate liveness and readiness probes.
+- **CI** that runs the type check and the test suite on every push.
+
+### Stop doing
+
+- **Stop owning passwords.** For a tool used inside teams, I would delegate
+  identity to an SSO/OIDC provider and delete the register, login and hashing
+  code, along with the password reset and email verification it would otherwise
+  need.
+- **Stop shipping a default `JWT_SECRET` in `docker-compose.yml`.** It is there
+  so a reviewer can start the service with one command. Anywhere real, the
+  secret would be required and come from a secret manager.
+- **Stop serving Swagger UI from the production API.** It is convenient for
+  review; in production I would publish the OpenAPI document separately.
+- **Stop storing note text only as plain text in one column** once notes need
+  formatting or attachments; bodies would move to a structured format and
+  files to object storage.
+
+## Configuration
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `DATABASE_URL` | none, required | `postgres://...` |
+| `JWT_SECRET` | none, required | At least 32 characters. Compose supplies a development-only default; set your own anywhere shared |
+| `JWT_EXPIRES_IN_SECONDS` | `3600` | Access token lifetime |
+| `PORT` | `3000` | |
+| `RATE_LIMIT_PER_MINUTE` | `300` | Per signed-in user |
+| `AUTH_RATE_LIMIT_PER_MINUTE` | `10` | Register and login, per IP |
+| `TRUST_PROXY` | `0` | Number of reverse proxies in front of the API |
+
+The API refuses to start if a value is missing or invalid.
 
 ## Development
+
+Requires Node 24.2 or later.
 
 ```sh
 npm install
@@ -201,7 +306,8 @@ npm test
 ```
 
 They concentrate on what would hurt most if it broke: isolation between teams,
-read-only sharing, role checks, and stale-write rejection.
+read-only sharing, role checks, stale-write rejection, hostile input, and rate
+limits.
 
 ## Layout
 
@@ -211,6 +317,7 @@ src/
   teams/     teams and memberships; membership/role checks
   notes/     notes, search, pagination, sharing, access rules
   db/        Drizzle schema, DB provider, migration runner
+  common/    error filter, input guard, per-user rate limiter
 drizzle/     generated SQL migrations (committed)
 test/        end-to-end tests
 ```

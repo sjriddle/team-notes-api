@@ -64,7 +64,10 @@ export class NotesController {
   /** Author or owning-team admin only. */
   @Delete('notes/:id')
   @HttpCode(204)
-  remove(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+  remove(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.notes.remove(user.id, id);
   }
 

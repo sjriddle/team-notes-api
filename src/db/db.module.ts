@@ -25,7 +25,16 @@ export function pgErrorCode(err: unknown): string | undefined {
   providers: [
     {
       provide: PG_POOL,
-      useFactory: () => new pg.Pool({ connectionString: config.databaseUrl }),
+      useFactory: () =>
+        new pg.Pool({
+          connectionString: config.databaseUrl,
+          max: 10,
+          idleTimeoutMillis: 30_000,
+          // Fail fast instead of hanging: when the pool is exhausted or the
+          // database is unreachable, and when one query runs away.
+          connectionTimeoutMillis: 5_000,
+          statement_timeout: 10_000,
+        }),
     },
     {
       provide: DB,
