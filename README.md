@@ -102,6 +102,7 @@ All routes except register, login, health and the docs page need
 | GET | `/notes/:id/shares` | Teams the note is shared with | admin, member |
 | POST | `/notes/:id/shares` | Share read-only with another team | admin or member of both teams |
 | DELETE | `/notes/:id/shares/:teamId` | Stop sharing | admin, member, or receiving team's admin |
+| GET | `/health` | Health check; fails if the database is unreachable | anyone |
 
 For note routes, "admin" and "member" mean the caller's role in the team that
 owns the note.
@@ -124,10 +125,6 @@ rate limited.
 
 ## How I read the brief
 
-> You're building a backend for a note taking service used and shared amongst
-> several small teams. Users need somewhere to capture and work with their
-> notes.
-
 The brief leaves language, framework, schema, endpoints, storage and scope to
 me. Where each is defended:
 
@@ -141,19 +138,19 @@ me. Where each is defended:
 
 What I took the brief to mean:
 
-- **"Used and shared amongst several small teams"**, both ways: teams are
-  isolated from each other, and a note can be shared from one team to another.
+- **Used and shared among teams** means both things: each team's notes are
+  private to that team, and a note can also be shared from one team to another.
 - **A note belongs to exactly one team.** Everyone in the team can read it;
   admins and members can edit it.
 - **"Their notes" includes private ones.** Each user has a personal team of one.
 - **Sharing to another team is read-only**, so the owning team stays the one
   place a note is edited.
 - **A user can be in several teams**, with a role in each.
-- **"Capture and work with"** means create, edit, tag, search, filter, page
-  through and delete. Plain-text bodies; no attachments.
+- **A place to capture and work with notes** means the user can create, edit,
+  tag, search, filter, page through, delete and restore them. Bodies are plain
+  text, with no attachments.
 
-Left out on purpose, so the time went on getting sharing and concurrent edits
-right:
+Left out on purpose due to time or scope:
 
 - **A front-end.** The brief asks for a backend; Swagger at `/docs` and the
   curl walkthrough stand in as the client.
@@ -172,20 +169,20 @@ what a caller may do with a note: admins and members of the owning team get `wri
 its viewers, and members of a team the note is shared with, get `read`;
 everyone else gets `404`.
 
-- **Why relational.** The hard part is deciding who can see a note, and that is
+- **Why relational:** The hard part is deciding who can see a note, and that is
   a question about relationships. In Postgres it is a join that is correct at
-  the moment of the request, so removing a member, changing a role or revoking
+  the moment of the request, so removing a member, changing a role, or revoking
   a share takes effect on the next call. A document store would have me copy
   membership into each note and keep the copies in step.
-- **Why 404, not 403.** Ids cannot be probed to learn what exists. `403` is
+- **Why 404, not 403:** IDs cannot be probed to learn what exists. `403` is
   used only when the caller can see the thing but may not do that action.
-- **Why personal notes are a team of one.** A private note is a note in a
+- **Why personal notes are a team of one:** A private note is a note in a
   single-member team, created in the same transaction as the user. There is no
   second code path, so no second access rule to get wrong.
-- **Why sharing is read-only.** The owning team stays the one place a note is
-  edited, deleted and shared from. The sharer must be an admin or member of
+- **Why sharing is read-only:** The owning team stays the one place a note is
+  edited, deleted, and shared from. The sharer must be an admin or member of
   both teams, so notes cannot be pushed at unrelated teams.
-- **Cost.** Schema changes need migrations, every request reads membership from
+- **Cost:** Schema changes need migrations, every request reads membership from
   the database, and the list query's "owned OR shared" filter cannot be fully
   served by one index.
 
@@ -195,12 +192,12 @@ Every note has a `version`. An update must send the version the client last
 read and is applied with `WHERE id = $1 AND version = $2`. If no row matches,
 somebody else saved first and the API answers `409`.
 
-- **Why.** Two people will edit the same shared note. Last-write-wins silently
-  erases the first save. Locking leaves stranded locks to clean up. Real-time
-  co-editing (CRDT) is a large, stateful build, out of proportion for small
-  teams. The version check is one atomic statement, holds no lock while someone
-  types, and keeps the API stateless.
-- **Cost.** Clients must handle the `409` (merge and retry; the response
+- **Why a version check:** Two people will edit the same shared note.
+  Last-write-wins silently erases the first save. Locking leaves stranded locks
+  to clean up. Real-time co-editing (CRDT) is a large, stateful build, out of
+  proportion for small teams. The version check is one atomic statement, holds
+  no lock while someone types, and keeps the API stateless.
+- **Cost:** Clients must handle the `409` (merge and retry; the response
   carries the current note), and the check is per note, so edits to different
   fields still conflict.
 
@@ -209,15 +206,15 @@ somebody else saved first and the API answers `409`.
 A global guard requires authentication on every route; routes opt out with
 `@Public()`. Only register, login, health and the docs page are public.
 
-- **Why.** In Express, protecting a route is something you remember to do; here
-  a new route is protected even if its author forgets. Nest also gives a
+- **Why NestJS:** In Express, protecting a route is something you remember to
+  do. Here, a new route is protected even if its author forgets. Nest also gives a
   structure other engineers know, dependency injection that lets the tests boot
   the real application, and an OpenAPI page generated from the same DTOs that
   validate requests.
-- **What it does not do.** Nest does not supply the auth itself. The JWT guard
+- **What it does not do:** Nest does not supply the auth itself. The JWT guard
   is about 40 lines I wrote, and the access rule lives in a service because it
   depends on data only known after a query.
-- **Cost.** A heavier dependency tree, decorators that rely on a legacy
+- **Cost:** A heavier dependency tree, decorators that rely on a legacy
   TypeScript feature, and more ceremony per endpoint. For a one-file prototype
   I would use Express.
 
@@ -238,8 +235,7 @@ A global guard requires authentication on every route; routes opt out with
 - **Migrations** are committed SQL applied by a one-shot Compose job. The API
   never migrates on boot, so replicas cannot race.
 - **Search** is Postgres full-text search over title and body with a GIN index.
-  No second system to run; results are newest-first, not ranked, and
-  English-only.
+  No second system to run; results are newest-first and not ranked.
 - **Tags** are a `text[]` column with a GIN index. Simple to filter; renaming or
   counting tags is more awkward than with a tags table.
 - **Pagination** is keyset on `(created_at, id)`: stable and fast while notes
@@ -248,8 +244,8 @@ A global guard requires authentication on every route; routes opt out with
   and restore them. Deleting a whole team is permanent.
 - **Auth** is a stateless one-hour JWT (HS256, algorithm pinned), with no
   refresh or revocation: a leaked token is valid until it expires.
-- **Passwords** use scrypt from `node:crypto` at N=2^17, with the cost stored in
-  each hash so it can be raised later. Login takes the same time whether or not
+- **Passwords** use `scrypt` from `node:crypto` at N=2^17, with the cost stored
+  in each hash so it can be raised later. Login takes the same time whether or not
   the email exists.
 - **Rate limits** are 10 a minute per IP on register and login, and 300 a
   minute per signed-in user elsewhere. They are keyed by user because a small
@@ -263,26 +259,41 @@ A global guard requires authentication on every route; routes opt out with
 ### Change
 
 - **Split the list query** into a `UNION` of "owned" and "shared", each using
-  its own index. It is the first thing to slow down as notes grow.
+  its own index. Today one statement filters on "owned OR shared", which is
+  simple and correct but cannot use a single index for both halves, so it is
+  the first thing to slow down as notes grow.
 - **Move rate-limit counters out of process** (Redis or the edge). Today each
   replica enforces its own limit.
-- **Limit login attempts per account**, not only per IP.
-- **Rank search results by relevance** and add highlighting.
-- **Version the API** (`/v1`) before a second client depends on it.
+- **Limit login attempts per account**, not only per IP. This would stop an
+  attacker trying many passwords on one account from different addresses.
+- **Rank search results by relevance** and add highlighting. Ranking is a small
+  change to the query, but pagination would need a different cursor, because
+  results would no longer be in date order.
+- **Version the API** (`/v1`) before a second client depends on it. Today there
+  is no version prefix, so a breaking change would reach every client at once.
 
 ### Add
 
 - **Note history.** Versions are already counted. Keeping prior revisions would
-  give undo and "who changed what".
-- **An audit trail** for membership and sharing changes.
+  give undo and "who changed what", and a conflict could then offer a merge
+  against the common ancestor instead of only a `409`.
+- **An audit trail** for membership and sharing changes: an append-only table
+  recording who changed what, and when.
 - **Invitations** for people who have not registered. Today a member must
   already have an account, and adding by email reveals whether one exists.
 - **A purge for deleted notes.** They can be restored, but are otherwise kept
-  forever.
-- **Soft delete for teams.** Deleting a team is permanent today.
-- **Sharing a note with one person**, not only with a whole team.
+  forever. A scheduled job would remove notes deleted more than a set number of
+  days ago; their shares go with them.
+- **Soft delete for teams.** Deleting a team is permanent today. A soft delete
+  would hide the team with its notes and shares, and let an admin restore it.
+- **Sharing a note with one person**, not only with a whole team. Team sharing
+  is simpler, but a user may want to share with a colleague who is in none of
+  their teams.
 - **Request logs with a request id, metrics, and separate liveness and
-  readiness probes.**
+  readiness probes.** Today one `/health` endpoint answers both "is the process
+  up" and "can it reach the database". Splitting them lets an orchestrator
+  restart a stuck process without restarting everything during a database
+  outage, and request ids make production problems traceable.
 
 ### Stop doing
 
