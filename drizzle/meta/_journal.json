@@ -8,6 +8,13 @@
       "when": 1797290881489,
       "tag": "0000_init",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797293152808,
+      "tag": "0001_viewer_role_and_personal_teams",
+      "breakpoints": true
     }
   ]
 }

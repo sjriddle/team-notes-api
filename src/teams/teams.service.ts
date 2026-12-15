@@ -1,68 +1,122 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, eq } from 'drizzle-orm';
-import { DB, type Db, pgErrorCode } from '../db/db.module.js';
+import { and, asc, eq, sql } from 'drizzle-orm';
+import { DB, type Db, pgErrorCode, type Tx } from '../db/db.module.js';
 import { memberships, teams, users } from '../db/schema.js';
 
-export type TeamRole = 'admin' | 'member';
+/** admin: manages members and any note. member: creates and edits. viewer: reads. */
+export type TeamRole = 'admin' | 'member' | 'viewer';
+
+export interface Membership {
+  role: TeamRole;
+  isPersonal: boolean;
+}
+
+/**
+ * Every user gets a team of one for their private notes, so personal notes
+ * follow exactly the same access rule as team notes. Call inside the
+ * registration transaction.
+ */
+export async function createPersonalTeam(tx: Tx, userId: string) {
+  const [team] = await tx
+    .insert(teams)
+    .values({ name: 'Personal', personalForUserId: userId })
+    .returning({ id: teams.id });
+  await tx
+    .insert(memberships)
+    .values({ teamId: team.id, userId, role: 'admin' });
+}
+
+const lastAdmin = () =>
+  new ConflictException('A team must keep at least one admin');
 
 @Injectable()
 export class TeamsService {
   constructor(@Inject(DB) private readonly db: Db) {}
 
-  async getRole(userId: string, teamId: string): Promise<TeamRole | null> {
+  async getMembership(
+    userId: string,
+    teamId: string,
+  ): Promise<Membership | null> {
     const [row] = await this.db
-      .select({ role: memberships.role })
+      .select({
+        role: memberships.role,
+        personalForUserId: teams.personalForUserId,
+      })
       .from(memberships)
+      .innerJoin(teams, eq(teams.id, memberships.teamId))
       .where(
         and(eq(memberships.teamId, teamId), eq(memberships.userId, userId)),
       );
-    return row?.role ?? null;
+    return row
+      ? { role: row.role, isPersonal: row.personalForUserId !== null }
+      : null;
   }
 
   /**
    * Non-members get 404, not 403, so team ids cannot be probed for existence.
    */
-  async requireMember(userId: string, teamId: string): Promise<TeamRole> {
-    const role = await this.getRole(userId, teamId);
-    if (!role) throw new NotFoundException('Team not found');
-    return role;
+  async requireMember(userId: string, teamId: string): Promise<Membership> {
+    const membership = await this.getMembership(userId, teamId);
+    if (!membership) throw new NotFoundException('Team not found');
+    return membership;
   }
 
-  async requireAdmin(userId: string, teamId: string): Promise<void> {
-    const role = await this.requireMember(userId, teamId);
-    if (role !== 'admin') {
+  /** Admin of a shared team: the only one who may change its membership. */
+  private async requireAdminOfSharedTeam(userId: string, teamId: string) {
+    const membership = await this.requireMember(userId, teamId);
+    if (membership.role !== 'admin') {
       throw new ForbiddenException('Team admin role required');
+    }
+    this.rejectPersonal(membership);
+  }
+
+  private rejectPersonal(membership: Membership) {
+    if (membership.isPersonal) {
+      throw new BadRequestException(
+        'A personal team cannot have its members changed',
+      );
     }
   }
 
   create(userId: string, name: string) {
     return this.db.transaction(async (tx) => {
-      const [team] = await tx.insert(teams).values({ name }).returning();
+      const [team] = await tx.insert(teams).values({ name }).returning({
+        id: teams.id,
+        name: teams.name,
+        createdAt: teams.createdAt,
+      });
       await tx
         .insert(memberships)
         .values({ teamId: team.id, userId, role: 'admin' });
-      return { ...team, role: 'admin' as const };
+      return { ...team, isPersonal: false, role: 'admin' as const };
     });
   }
 
+  /** The caller's teams with their role in each; personal team first. */
   listForUser(userId: string) {
     return this.db
       .select({
         id: teams.id,
         name: teams.name,
         createdAt: teams.createdAt,
+        isPersonal: sql<boolean>`${teams.personalForUserId} is not null`,
         role: memberships.role,
       })
       .from(memberships)
       .innerJoin(teams, eq(teams.id, memberships.teamId))
       .where(eq(memberships.userId, userId))
-      .orderBy(asc(teams.name));
+      .orderBy(
+        sql`${teams.personalForUserId} is null`,
+        asc(teams.name),
+        asc(teams.id),
+      );
   }
 
   async listMembers(actorId: string, teamId: string) {
@@ -87,7 +141,7 @@ export class TeamsService {
     email: string,
     role: TeamRole = 'member',
   ) {
-    await this.requireAdmin(actorId, teamId);
+    await this.requireAdminOfSharedTeam(actorId, teamId);
     const [user] = await this.db
       .select({ id: users.id, email: users.email, name: users.name })
       .from(users)
@@ -107,31 +161,60 @@ export class TeamsService {
     return { userId: user.id, email: user.email, name: user.name, role };
   }
 
+  /** Admin only. The last admin cannot be demoted. */
+  async updateRole(
+    actorId: string,
+    teamId: string,
+    userId: string,
+    role: TeamRole,
+  ) {
+    await this.requireAdminOfSharedTeam(actorId, teamId);
+    await this.db.transaction(async (tx) => {
+      const { target, admins } = await this.lockMembers(tx, teamId, userId);
+      if (target.role === 'admin' && role !== 'admin' && admins === 1) {
+        throw lastAdmin();
+      }
+      await tx
+        .update(memberships)
+        .set({ role })
+        .where(
+          and(eq(memberships.teamId, teamId), eq(memberships.userId, userId)),
+        );
+    });
+    return { userId, role };
+  }
+
   /** Admins can remove anyone; members can remove themselves (leave). */
   async removeMember(actorId: string, teamId: string, userId: string) {
-    const actorRole = await this.requireMember(actorId, teamId);
-    if (actorId !== userId && actorRole !== 'admin') {
+    const actor = await this.requireMember(actorId, teamId);
+    if (actorId !== userId && actor.role !== 'admin') {
       throw new ForbiddenException('Team admin role required');
     }
+    this.rejectPersonal(actor);
     await this.db.transaction(async (tx) => {
-      // Lock the team's memberships so two concurrent removals cannot both
-      // pass the last-admin check.
-      const members = await tx
-        .select({ userId: memberships.userId, role: memberships.role })
-        .from(memberships)
-        .where(eq(memberships.teamId, teamId))
-        .for('update');
-      const target = members.find((m) => m.userId === userId);
-      if (!target) throw new NotFoundException('Member not found');
-      const admins = members.filter((m) => m.role === 'admin').length;
-      if (target.role === 'admin' && admins === 1) {
-        throw new ConflictException('A team must keep at least one admin');
-      }
+      const { target, admins } = await this.lockMembers(tx, teamId, userId);
+      if (target.role === 'admin' && admins === 1) throw lastAdmin();
       await tx
         .delete(memberships)
         .where(
           and(eq(memberships.teamId, teamId), eq(memberships.userId, userId)),
         );
     });
+  }
+
+  /**
+   * Locks the team's memberships so two concurrent changes cannot both pass
+   * the last-admin check and leave the team with no admin.
+   */
+  private async lockMembers(tx: Tx, teamId: string, userId: string) {
+    const members = await tx
+      .select({ userId: memberships.userId, role: memberships.role })
+      .from(memberships)
+      .where(eq(memberships.teamId, teamId))
+      .for('update');
+    const target = members.find((m) => m.userId === userId);
+    if (!target) throw new NotFoundException('Member not found');
+    const admins = members.filter((m) => m.role === 'admin').length;
+    return { target, admins };
   }
 }

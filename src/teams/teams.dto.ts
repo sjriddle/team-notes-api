@@ -23,6 +23,11 @@ export class AddMemberDto {
   email: string;
 
   @IsOptional()
-  @IsIn(['admin', 'member'])
-  role?: 'admin' | 'member';
+  @IsIn(['admin', 'member', 'viewer'])
+  role?: 'admin' | 'member' | 'viewer';
+}
+
+export class UpdateMemberDto {
+  @IsIn(['admin', 'member', 'viewer'])
+  role: 'admin' | 'member' | 'viewer';
 }

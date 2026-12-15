@@ -2,7 +2,8 @@
 
 A REST back-end for a note-taking service used and shared amongst several small
 teams. Users sign up, form teams, and capture, edit, tag, search and share
-notes.
+notes. Each user also has a personal space for private notes, and each team
+member is an admin, a member or a read-only viewer.
 
 Stack: TypeScript, NestJS 12, PostgreSQL 17, Drizzle ORM, Docker Compose.
 
@@ -70,22 +71,36 @@ All routes except register, login and health need `Authorization: Bearer <token>
 
 | Method | Path | Purpose | Who |
 | --- | --- | --- | --- |
-| POST | `/auth/register` | Create an account, returns a token | anyone |
+| POST | `/auth/register` | Create an account and its personal team, returns a token | anyone |
 | POST | `/auth/login` | Exchange credentials for a token | anyone |
 | GET | `/me` | Current user | signed-in user |
 | POST | `/teams` | Create a team | signed-in user (becomes admin) |
-| GET | `/teams` | Teams I belong to | signed-in user |
+| GET | `/teams` | Teams I belong to, personal team first | signed-in user |
 | GET | `/teams/:teamId/members` | List members | team member |
-| POST | `/teams/:teamId/members` | Add a registered user by email | team admin |
+| POST | `/teams/:teamId/members` | Add a registered user by email, with a role | team admin |
+| PATCH | `/teams/:teamId/members/:userId` | Change a member's role | team admin |
 | DELETE | `/teams/:teamId/members/:userId` | Remove a member, or leave | team admin, or yourself |
-| POST | `/teams/:teamId/notes` | Create a note | team member |
-| GET | `/teams/:teamId/notes` | List notes: `q`, `tag`, `limit`, `cursor` | team member |
+| POST | `/teams/:teamId/notes` | Create a note | admin or member |
+| GET | `/teams/:teamId/notes` | List notes: `q`, `tag`, `limit`, `cursor` | any role in the team |
 | GET | `/notes/:id` | Read a note | owning team, or a team it is shared with |
-| PATCH | `/notes/:id` | Edit; body must carry the current `version` | owning team member |
-| DELETE | `/notes/:id` | Delete (soft) | author or owning team admin |
-| GET | `/notes/:id/shares` | Teams the note is shared with | owning team member |
-| POST | `/notes/:id/shares` | Share read-only with another team | member of both teams |
-| DELETE | `/notes/:id/shares/:teamId` | Stop sharing | owning team member, or receiving team admin |
+| PATCH | `/notes/:id` | Edit; body must carry the current `version` | admin or member of the owning team |
+| DELETE | `/notes/:id` | Delete (soft) | owning team admin, or the author while a member |
+| GET | `/notes/:id/shares` | Teams the note is shared with | admin or member of the owning team |
+| POST | `/notes/:id/shares` | Share read-only with another team | admin or member of both teams |
+| DELETE | `/notes/:id/shares/:teamId` | Stop sharing | admin or member of the owning team, or receiving team admin |
+
+Roles, per team:
+
+| Role | Can |
+| --- | --- |
+| `admin` | Everything a member can, plus add, remove and re-role members and delete any note |
+| `member` | Read, create and edit notes; share them; delete notes they wrote |
+| `viewer` | Read only |
+
+Personal notes: every user gets a team of one called "Personal" at
+registration. Create a note there (`POST /teams/<personal team id>/notes`) and
+only you can see it. Its membership is fixed, and a personal note can be shared
+read-only with a team you can write in.
 
 Errors use one shape: `{ "statusCode": 409, "message": "...", "error": "Conflict" }`.
 Status codes: `400` validation, `401` no or bad token, `403` visible but not
@@ -103,16 +118,19 @@ The brief is short, so these are the readings I built to:
 - **"Used and shared amongst several small teams"** is taken both ways. Several
   teams use the one service and are isolated from each other, and a note can
   also be shared from one team to another.
-- **A note belongs to exactly one team.** Everyone in that team can read and
-  edit it; that is what makes it a team's note and not one person's.
+- **A note belongs to exactly one team.** Everyone in that team can read it,
+  and admins and members can edit it; that is what makes it a team's note and
+  not one person's.
+- **"Their notes" also means private ones.** Each user has a personal team of
+  one, so a private note is a team note whose team has a single member.
 - **Sharing to another team is read-only.** The owning team stays the single
   place a note is edited.
-- **A user can belong to several teams**, with a role (`admin` or `member`) in
-  each.
+- **A user can belong to several teams**, with a role (`admin`, `member` or
+  read-only `viewer`) in each.
 - **"Capture and work with"** means create, edit, tag, full-text search, filter,
   page through and delete. Plain-text bodies; no attachments or rich text.
-- Teams are small, so team administration is minimal: add by email, remove,
-  leave.
+- Teams are small, so team administration is minimal: add by email, change role,
+  remove, leave.
 
 ## The design choices I spent the most time on
 
@@ -120,8 +138,14 @@ The brief is short, so these are the readings I built to:
 
 PostgreSQL, with `users`, `teams`, `memberships`, `notes` (each owned by one
 team) and `note_shares`. One function, `NotesService.loadWithAccess`, decides
-access for every note route: members of the owning team get `write`, members
-of a team the note is shared with get `read`, and everyone else gets `404`.
+access for every note route: admins and members of the owning team get
+`write`, its viewers and members of a team the note is shared with get `read`,
+and everyone else gets `404`.
+
+- **Why personal notes are a team of one.** A private note is a note in a team
+  with a single member, marked by a unique `personal_for_user_id` on `teams`
+  and created in the same transaction as the user. There is no second code
+  path for private notes, so there is no second access rule to get wrong.
 
 - **Why relational.** The hard part is not storing notes but deciding who can
   see them, and that is a question about relationships. In Postgres it is a
@@ -242,11 +266,10 @@ public.
 - **Invitations** for people who have not registered yet. Today a member can
   only be added by the email of an existing account, which also reveals whether
   that email has an account.
-- **Role changes and team rename/delete endpoints.** Today a role is set when a
-  member is added.
+- **Team rename and delete endpoints.**
 - **Restore and purge for deleted notes.** Soft-deleted rows are currently kept
   forever and can only be restored in the database.
-- **Personal (private) notes** that belong to one user and no team.
+- **Sharing a note with one person**, not only with a whole team.
 - **Operational basics:** structured request logs with a request id, metrics,
   and separate liveness and readiness probes.
 - **CI** that runs the type check and the test suite on every push.
@@ -306,8 +329,8 @@ npm test
 ```
 
 They concentrate on what would hurt most if it broke: isolation between teams,
-read-only sharing, role checks, stale-write rejection, hostile input, and rate
-limits.
+read-only sharing, the three roles, personal notes, stale-write rejection,
+hostile input, and rate limits.
 
 ## Layout
 

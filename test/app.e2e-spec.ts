@@ -130,8 +130,9 @@ describe('team isolation', () => {
       .expect(404);
     await http().delete(`/notes/${note.id}`).set(mallory.auth).expect(404);
 
+    // Mallory sees only her own personal team.
     const teams = await http().get('/teams').set(mallory.auth).expect(200);
-    expect(teams.body).toEqual([]);
+    expect(teams.body.map((t: any) => t.isPersonal)).toEqual([true]);
   });
 
   it('lets only admins manage members and keeps one admin', async () => {
@@ -444,5 +445,172 @@ describe('hostile input', () => {
     const res = await http().get('/health').expect(200);
     expect(res.headers['x-content-type-options']).toBe('nosniff');
     expect(res.headers['x-powered-by']).toBeUndefined();
+  });
+});
+
+describe('viewer role', () => {
+  it('can read but not create, edit, delete or share', async () => {
+    const alice = await signUp('alice');
+    const vic = await signUp('vic');
+    const alpha = await createTeam(alice, 'Alpha');
+    await http()
+      .post(`/teams/${alpha}/members`)
+      .set(alice.auth)
+      .send({ email: vic.email, role: 'viewer' })
+      .expect(201);
+    const note = await createNote(alice, alpha, { title: 'Handbook' });
+
+    const list = await http()
+      .get(`/teams/${alpha}/notes`)
+      .set(vic.auth)
+      .expect(200);
+    expect(list.body.items).toHaveLength(1);
+    const read = await http()
+      .get(`/notes/${note.id}`)
+      .set(vic.auth)
+      .expect(200);
+    expect(read.body.access).toBe('read');
+
+    await http()
+      .post(`/teams/${alpha}/notes`)
+      .set(vic.auth)
+      .send({ title: 'nope' })
+      .expect(403);
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(vic.auth)
+      .send({ title: 'nope', version: 1 })
+      .expect(403);
+    await http().delete(`/notes/${note.id}`).set(vic.auth).expect(403);
+    await http().get(`/notes/${note.id}/shares`).set(vic.auth).expect(403);
+
+    // A viewer cannot share a team's note out, nor share their own note in.
+    const vics = await createTeam(vic, "Vic's team");
+    await http()
+      .post(`/notes/${note.id}/shares`)
+      .set(vic.auth)
+      .send({ teamId: vics })
+      .expect(403);
+    const vicNote = await createNote(vic, vics, { title: 'Mine' });
+    await http()
+      .post(`/notes/${vicNote.id}/shares`)
+      .set(vic.auth)
+      .send({ teamId: alpha })
+      .expect(403);
+  });
+
+  it('lets an admin change roles, with effect on the next request', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    const alpha = await createTeam(alice, 'Alpha');
+    await http()
+      .post(`/teams/${alpha}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(201);
+    const bobs = await createNote(bob, alpha, { title: "Bob's" });
+    const role = (r: string, who: Session, target: Session) =>
+      http()
+        .patch(`/teams/${alpha}/members/${target.id}`)
+        .set(who.auth)
+        .send({ role: r });
+
+    await role('viewer', bob, bob).expect(403); // members cannot change roles
+    await role('owner', alice, bob).expect(400);
+    await role('viewer', alice, bob).expect(200);
+
+    // Demoted: Bob can no longer edit or delete even the note he wrote.
+    await http()
+      .patch(`/notes/${bobs.id}`)
+      .set(bob.auth)
+      .send({ title: 'x', version: 1 })
+      .expect(403);
+    await http().delete(`/notes/${bobs.id}`).set(bob.auth).expect(403);
+
+    await role('member', alice, alice).expect(409); // last admin stays
+    await role('admin', alice, bob).expect(200);
+    await role('member', bob, alice).expect(200); // now there are two
+    const members = await http()
+      .get(`/teams/${alpha}/members`)
+      .set(bob.auth)
+      .expect(200);
+    expect(members.body.map((m: any) => m.role).sort()).toEqual([
+      'admin',
+      'member',
+    ]);
+  });
+});
+
+describe('personal notes', () => {
+  it('gives each user a private team that nobody else can see or join', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    await createTeam(alice, 'Alpha');
+
+    const teams = await http().get('/teams').set(alice.auth).expect(200);
+    expect(teams.body.map((t: any) => [t.name, t.isPersonal, t.role])).toEqual([
+      ['Personal', true, 'admin'], // listed first
+      ['Alpha', false, 'admin'],
+    ]);
+    const personal = teams.body[0].id;
+
+    const note = await createNote(alice, personal, { title: 'Diary' });
+    await http().get(`/notes/${note.id}`).set(alice.auth).expect(200);
+    await http().get(`/notes/${note.id}`).set(bob.auth).expect(404);
+    await http().get(`/teams/${personal}/notes`).set(bob.auth).expect(404);
+
+    // Membership of a personal team is fixed.
+    await http()
+      .post(`/teams/${personal}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(400);
+    await http()
+      .delete(`/teams/${personal}/members/${alice.id}`)
+      .set(alice.auth)
+      .expect(400);
+    await http()
+      .patch(`/teams/${personal}/members/${alice.id}`)
+      .set(alice.auth)
+      .send({ role: 'viewer' })
+      .expect(400);
+  });
+
+  it('lets the owner share a personal note with a team, read-only', async () => {
+    const alice = await signUp('alice');
+    const bob = await signUp('bob');
+    const alpha = await createTeam(alice, 'Alpha');
+    await http()
+      .post(`/teams/${alpha}/members`)
+      .set(alice.auth)
+      .send({ email: bob.email })
+      .expect(201);
+    const teams = await http().get('/teams').set(alice.auth).expect(200);
+    const personal = teams.body[0].id;
+    const note = await createNote(alice, personal, { title: 'Draft proposal' });
+
+    await http()
+      .post(`/notes/${note.id}/shares`)
+      .set(alice.auth)
+      .send({ teamId: alpha })
+      .expect(201);
+    const read = await http()
+      .get(`/notes/${note.id}`)
+      .set(bob.auth)
+      .expect(200);
+    expect(read.body.access).toBe('read');
+    await http()
+      .patch(`/notes/${note.id}`)
+      .set(bob.auth)
+      .send({ title: 'edited', version: 1 })
+      .expect(403);
+
+    // A team note cannot be shared into a personal team.
+    const teamNote = await createNote(alice, alpha, { title: 'Team note' });
+    await http()
+      .post(`/notes/${teamNote.id}/shares`)
+      .set(alice.auth)
+      .send({ teamId: personal })
+      .expect(400);
   });
 });

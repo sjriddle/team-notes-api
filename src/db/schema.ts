@@ -15,7 +15,9 @@ import {
 const ts = (name: string) =>
   timestamp(name, { withTimezone: true, precision: 3 });
 
-export const teamRole = pgEnum('team_role', ['admin', 'member']);
+// admin: manages members, edits and deletes any note.
+// member: creates and edits notes.  viewer: read-only.
+export const teamRole = pgEnum('team_role', ['admin', 'member', 'viewer']);
 
 export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -28,6 +30,11 @@ export const users = pgTable('users', {
 export const teams = pgTable('teams', {
   id: uuid('id').primaryKey().defaultRandom(),
   name: text('name').notNull(),
+  // Set only on a user's personal team (their private notes). Unique, so the
+  // database guarantees at most one personal team per user.
+  personalForUserId: uuid('personal_for_user_id')
+    .unique()
+    .references(() => users.id, { onDelete: 'cascade' }),
   createdAt: ts('created_at').notNull().defaultNow(),
 });
 

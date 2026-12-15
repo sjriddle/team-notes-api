@@ -13,6 +13,8 @@ export const DB = Symbol('DB');
 const PG_POOL = Symbol('PG_POOL');
 
 export type Db = NodePgDatabase<typeof schema>;
+/** The handle passed to a `db.transaction` callback. */
+export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 
 /** Postgres error code, whether or not Drizzle wrapped the driver error. */
 export function pgErrorCode(err: unknown): string | undefined {

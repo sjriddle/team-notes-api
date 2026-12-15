@@ -8,6 +8,7 @@ import { JwtService } from '@nestjs/jwt';
 import { eq } from 'drizzle-orm';
 import { DB, type Db, pgErrorCode } from '../db/db.module.js';
 import { users } from '../db/schema.js';
+import { createPersonalTeam } from '../teams/teams.service.js';
 import type { LoginDto, RegisterDto } from './auth.dto.js';
 import { hashPassword, verifyPassword } from './password.js';
 
@@ -32,10 +33,15 @@ export class AuthService {
   async register(dto: RegisterDto) {
     const passwordHash = await hashPassword(dto.password);
     try {
-      const [user] = await this.db
-        .insert(users)
-        .values({ email: dto.email, name: dto.name, passwordHash })
-        .returning(publicUser);
+      // One transaction: a user never exists without their personal team.
+      const user = await this.db.transaction(async (tx) => {
+        const [created] = await tx
+          .insert(users)
+          .values({ email: dto.email, name: dto.name, passwordHash })
+          .returning(publicUser);
+        await createPersonalTeam(tx, created.id);
+        return created;
+      });
       return { user, accessToken: await this.sign(user) };
     } catch (err) {
       if (pgErrorCode(err) === '23505') {

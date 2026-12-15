@@ -81,7 +81,10 @@ export class NotesService {
   ) {}
 
   async create(userId: string, teamId: string, dto: CreateNoteDto) {
-    await this.teams.requireMember(userId, teamId);
+    const { role } = await this.teams.requireMember(userId, teamId);
+    if (role === 'viewer') {
+      throw new ForbiddenException('Viewers cannot create notes in this team');
+    }
     const [note] = await this.db
       .insert(notes)
       .values({
@@ -158,7 +161,7 @@ export class NotesService {
     ) {
       throw new BadRequestException('Nothing to update');
     }
-    await this.requireOwningTeamRole(userId, noteId);
+    await this.requireWrite(userId, noteId);
     const [updated] = await this.db
       .update(notes)
       .set({
@@ -186,7 +189,7 @@ export class NotesService {
 
   /** Soft delete. Only the author or an admin of the owning team. */
   async remove(userId: string, noteId: string) {
-    const { note, role } = await this.requireOwningTeamRole(userId, noteId);
+    const { note, role } = await this.requireWrite(userId, noteId);
     if (note.authorId !== userId && role !== 'admin') {
       throw new ForbiddenException(
         'Only the author or a team admin can delete a note',
@@ -199,7 +202,7 @@ export class NotesService {
   }
 
   async listShares(userId: string, noteId: string) {
-    await this.requireOwningTeamRole(userId, noteId);
+    await this.requireWrite(userId, noteId);
     return this.db
       .select({
         teamId: noteShares.teamId,
@@ -213,16 +216,24 @@ export class NotesService {
   }
 
   /**
-   * Share read-only with another team. The caller must belong to both the
-   * owning team and the target team, so notes cannot be pushed at arbitrary
+   * Share read-only with another team. The caller must be able to write in
+   * both the owning team and the target team, so notes cannot be pushed at arbitrary
    * teams and team ids cannot be probed.
    */
   async share(userId: string, noteId: string, targetTeamId: string) {
-    const { note } = await this.requireOwningTeamRole(userId, noteId);
+    const { note } = await this.requireWrite(userId, noteId);
     if (targetTeamId === note.teamId) {
       throw new BadRequestException('Note already belongs to that team');
     }
-    await this.teams.requireMember(userId, targetTeamId);
+    const target = await this.teams.requireMember(userId, targetTeamId);
+    if (target.isPersonal) {
+      throw new BadRequestException(
+        'Notes cannot be shared to a personal team',
+      );
+    }
+    if (target.role === 'viewer') {
+      throw new ForbiddenException('Viewers cannot share notes into this team');
+    }
     await this.db
       .insert(noteShares)
       .values({ noteId, teamId: targetTeamId, sharedBy: userId })
@@ -237,8 +248,8 @@ export class NotesService {
   async unshare(userId: string, noteId: string, targetTeamId: string) {
     const { note, access } = await this.loadWithAccess(userId, noteId);
     if (access !== 'write') {
-      const targetRole = await this.teams.getRole(userId, targetTeamId);
-      if (targetRole !== 'admin') {
+      const target = await this.teams.getMembership(userId, targetTeamId);
+      if (target?.role !== 'admin') {
         throw new ForbiddenException('Not allowed to remove this share');
       }
     }
@@ -254,9 +265,12 @@ export class NotesService {
 
   /**
    * The single place note visibility is decided:
-   *  - member of the owning team      -> 'write'
-   *  - member of a team it's shared to -> 'read'
-   *  - anyone else                     -> 404 (existence is not revealed)
+   *  - admin or member of the owning team -> 'write'
+   *  - viewer in the owning team          -> 'read'
+   *  - member of a team it's shared to     -> 'read'
+   *  - anyone else                         -> 404 (existence is not revealed)
+   * A personal note is a note in the author's one-person team, so the same
+   * rule covers it.
    */
   private async loadWithAccess(userId: string, noteId: string) {
     const [note] = await this.db
@@ -265,8 +279,11 @@ export class NotesService {
       .where(and(eq(notes.id, noteId), isNull(notes.deletedAt)));
     if (!note) throw new NotFoundException('Note not found');
 
-    const role = await this.teams.getRole(userId, note.teamId);
-    if (role) return { note, access: 'write' as const, role };
+    const membership = await this.teams.getMembership(userId, note.teamId);
+    if (membership) {
+      const access = membership.role === 'viewer' ? 'read' : 'write';
+      return { note, access, role: membership.role } as const;
+    }
 
     const [shared] = await this.db
       .select({ teamId: noteShares.teamId })
@@ -284,11 +301,14 @@ export class NotesService {
     return { note, access: 'read' as const, role: null };
   }
 
-  private async requireOwningTeamRole(userId: string, noteId: string) {
-    const { note, role } = await this.loadWithAccess(userId, noteId);
-    if (!role) {
+  /** Admin or member of the owning team; viewers and shared-with teams get 403. */
+  private async requireWrite(userId: string, noteId: string) {
+    const { note, access, role } = await this.loadWithAccess(userId, noteId);
+    if (access !== 'write') {
       throw new ForbiddenException(
-        'This note is shared with your team read-only',
+        role === 'viewer'
+          ? 'Viewers have read-only access to this team'
+          : 'This note is shared with your team read-only',
       );
     }
     return { note, role };
