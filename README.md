@@ -129,6 +129,9 @@ The brief is short, so these are the readings I built to:
   read-only `viewer`) in each.
 - **"Capture and work with"** means create, edit, tag, full-text search, filter,
   page through and delete. Plain-text bodies; no attachments or rich text.
+- **No front-end.** The brief asks for a back-end, so the API is the "somewhere"
+  users capture and work with notes. The Swagger page at `/docs` and the curl
+  walkthrough above stand in as the client.
 - Teams are small, so team administration is minimal: add by email, change role,
   remove, leave.
 
@@ -272,7 +275,6 @@ public.
 - **Sharing a note with one person**, not only with a whole team.
 - **Operational basics:** structured request logs with a request id, metrics,
   and separate liveness and readiness probes.
-- **CI** that runs the type check and the test suite on every push.
 
 ### Stop doing
 
@@ -327,6 +329,9 @@ and migrate a separate `notes_test` database, so they do not touch dev data.
 docker compose up -d db
 npm test
 ```
+
+CI (`.github/workflows/ci.yml`) runs the type check and this suite against a
+Postgres service on every push to `main` and every pull request.
 
 They concentrate on what would hurt most if it broke: isolation between teams,
 read-only sharing, the three roles, personal notes, stale-write rejection,
